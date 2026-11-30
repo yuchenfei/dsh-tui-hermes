@@ -1,0 +1,425 @@
+import { NO_EVENTS } from '../contracts/dsh-tui.js'
+import type {
+  AgentEvent, AgentEventMeta, AgentEventOf, AssistantBlock, BackendLocale, CostReport, TurnEndReason, UsageDelta,
+} from '../contracts/dsh-tui.js'
+import type {
+  ErrorPayload, GatewayEventEnvelope, HermesUsage, MessageCompletePayload, MessageDeltaPayload, MessageInterimPayload,
+  NoticePayload, SessionLiveInfo, SessionTitlePayload, SessionUsagePayload, StatusUpdatePayload,
+  StreamDeltaPayload, ToolCompletePayload, ToolProgressPayload, ToolStartPayload,
+} from '../hermes/rpc-types.js'
+
+export interface EventTranslatorOptions {
+  readonly sessionId: string
+  readonly locale?: () => BackendLocale
+  readonly debug?: (message: string) => void
+  readonly now?: () => number
+  readonly initialModel?: string
+  readonly initialTitle?: string
+  readonly initialContextWindow?: number
+}
+
+export interface TranslatedBatch {
+  readonly events: readonly AgentEvent[]
+  readonly wake: NonNullable<AgentEventMeta['wake']>
+}
+
+export interface HermesEventTranslator {
+  translate(envelope: GatewayEventEnvelope): TranslatedBatch
+  forceCloseTurn(reason: TurnEndReason): readonly AgentEvent[]
+  nextSeq(): number
+  isTurnOpen(): boolean
+  currentTurn(): number
+  syncInfo(info: SessionLiveInfo | null | undefined): readonly AgentEvent[]
+  resetStreaming(): void
+}
+
+interface Attempt {
+  readonly attemptId: string
+  streamedText: string
+  streamedReasoning: string
+  segmentIndex: number
+}
+
+type SessionStatus = Extract<AgentEventOf<'session.status'>['status'], 'idle' | 'running' | 'requires-action'>
+
+function assistantBlocks(reasoning: string, text: string): AssistantBlock[] {
+  const blocks: AssistantBlock[] = []
+  if (reasoning !== '') blocks.push({ type: 'reasoning', text: reasoning })
+  if (text !== '') blocks.push({ type: 'text', text })
+  return blocks
+}
+
+function endReason(payload: MessageCompletePayload): TurnEndReason {
+  if (payload.interrupted === true || payload.status === 'interrupted' || payload.status === 'cancelled') {
+    return { kind: 'interrupted' }
+  }
+  if ((typeof payload.error === 'string' && payload.error !== '') || payload.status === 'error' || payload.status === 'failed') {
+    return { kind: 'error', message: payload.error || payload.failure_reason || 'Turn failed' }
+  }
+  return { kind: 'completed' }
+}
+
+// The gateway's nested Usage object also uses the TUI status-bar field names.
+interface UsageFields extends HermesUsage {
+  readonly input?: number | null
+  readonly output?: number | null
+  readonly prompt?: number | null
+  readonly completion?: number | null
+  readonly total?: number | null
+  readonly cache_read?: number | null
+  readonly cache_write?: number | null
+  readonly context_used?: number | null
+  readonly context_max?: number | null
+}
+
+function toUsage(payload: UsageFields | null | undefined): UsageDelta | undefined {
+  if (payload == null) return undefined
+  const input = payload.input_tokens ?? payload.prompt_tokens ?? payload.input ?? payload.prompt
+  const output = payload.output_tokens ?? payload.completion_tokens ?? payload.output ?? payload.completion
+  const cacheRead = payload.cache_read_tokens ?? payload.cache_read
+  const cacheWrite = payload.cache_write_tokens ?? payload.cache_creation_tokens ?? payload.cache_write
+  if (input == null && output == null && cacheRead == null && cacheWrite == null) return undefined
+  return {
+    ...(input != null ? { input } : {}),
+    ...(output != null ? { output } : {}),
+    ...(cacheRead != null ? { cacheRead } : {}),
+    ...(cacheWrite != null ? { cacheWrite } : {}),
+  }
+}
+
+function positiveFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+function readStatus(payload: StatusUpdatePayload): SessionStatus | undefined {
+  for (const value of [payload.status, payload.kind, payload.text]) {
+    if (typeof value !== 'string') continue
+    switch (value.trim().toLowerCase()) {
+      case 'idle':
+      case 'ready':
+        return 'idle'
+      case 'running':
+      case 'thinking':
+      case 'working':
+      case 'streaming':
+        return 'running'
+      case 'waiting':
+      case 'approval':
+      case 'requires-action':
+        return 'requires-action'
+    }
+  }
+  return undefined
+}
+
+export function createHermesEventTranslator(options: EventTranslatorOptions): HermesEventTranslator {
+  const now = options.now ?? Date.now
+  let seq = 0
+  let turn = 0
+  // A nonzero step also marks an open turn.
+  let step = 0
+  let toolBatchFinished = false
+  let settledAssistantInTurn = false
+  let attempt: Attempt | undefined
+  const openTools = new Map<string, { callId: string; name: string; startedAt: number }>()
+  const deltaDedup = new Map<string, number>()
+  let model = options.initialModel
+  let title = options.initialTitle
+  let contextWindow = options.initialContextWindow
+  let provider: string | undefined
+  let lastStatus: SessionStatus | undefined
+
+  const nextSeq = () => ++seq
+
+  function setStatus(events: AgentEvent[], status: SessionStatus): void {
+    if (lastStatus === status) return
+    lastStatus = status
+    events.push({ type: 'session.status', status })
+  }
+
+  function ensureTurn(events: AgentEvent[], time: number): void {
+    if (step !== 0) return
+    turn += 1
+    step = 1
+    events.push({ type: 'turn.start', turn, origin: 'user', time }, { type: 'step.start', turn, step })
+    setStatus(events, 'running')
+  }
+
+  function advanceStep(events: AgentEvent[]): void {
+    if (!toolBatchFinished) return
+    events.push({ type: 'step.end', turn, step })
+    step += 1
+    events.push({ type: 'step.start', turn, step })
+    toolBatchFinished = false
+  }
+
+  function startAttempt(events: AgentEvent[], time: number): Attempt {
+    ensureTurn(events, time)
+    advanceStep(events)
+    if (attempt === undefined) {
+      attempt = { attemptId: `attempt-${turn}-${step}`, streamedText: '', streamedReasoning: '', segmentIndex: 0 }
+      events.push({ type: 'assistant.attempt.start', attemptId: attempt.attemptId, turn, step })
+    }
+    return attempt
+  }
+
+  function emitDelta(
+    events: AgentEvent[], time: number, delta: AgentEventOf<'assistant.delta'>['delta'], index: number, segment?: number | null,
+  ): void {
+    const current = startAttempt(events, time)
+    current.segmentIndex = segment ?? current.segmentIndex
+    if (delta.kind === 'text') current.streamedText += delta.text
+    if (delta.kind === 'reasoning') current.streamedReasoning += delta.text
+    events.push({ type: 'assistant.delta', attemptId: current.attemptId, index, time, delta })
+  }
+
+  function rememberDelta(payload: StreamDeltaPayload, prefix: string): boolean {
+    if (typeof payload.offset !== 'number') return true
+    const key = `${prefix}${payload.turn_id ?? (step === 0 ? turn + 1 : turn)}:${payload.segment ?? 0}`
+    const seenOffset = deltaDedup.get(key)
+    if (seenOffset !== undefined && payload.offset <= seenOffset) return false
+    deltaDedup.set(key, payload.offset)
+    return true
+  }
+
+  function settleAssistant(
+    events: AgentEvent[], blocks: readonly AssistantBlock[], time: number, reason: TurnEndReason, usage?: UsageDelta,
+  ): void {
+    const attemptId = attempt?.attemptId ?? `attempt-${turn}-${step}`
+    events.push({
+      type: 'assistant.message', seq: nextSeq(), anchor: `assistant-${turn}-${step}`, turn, step, attemptId, time,
+      ...(model ? { model } : {}), blocks, ...(usage ? { usage } : {}),
+      ...(reason.kind === 'interrupted' ? { interrupted: true } : {}), canonical: true,
+    })
+    events.push({ type: 'assistant.attempt.end', attemptId, turn, step, outcome: reason.kind === 'completed' ? 'committed' : 'aborted' })
+    attempt = undefined
+    settledAssistantInTurn = true
+  }
+
+  function resetStreaming(): void {
+    step = 0
+    toolBatchFinished = false
+    settledAssistantInTurn = false
+    attempt = undefined
+    openTools.clear()
+    deltaDedup.clear()
+  }
+
+  function closeTurn(events: AgentEvent[], reason: TurnEndReason, time: number, usage?: UsageDelta, cost?: CostReport): void {
+    events.push(
+      { type: 'step.end', turn, step },
+      { type: 'turn.end', turn, reason, time, ...(usage ? { usage } : {}), ...(cost ? { cost } : {}) },
+      { type: 'session.status', status: 'idle' },
+    )
+    lastStatus = 'idle'
+    resetStreaming()
+  }
+
+  function forceCloseTurn(reason: TurnEndReason): readonly AgentEvent[] {
+    if (step === 0) return NO_EVENTS
+    const events: AgentEvent[] = []
+    const time = now()
+    if (attempt !== undefined) {
+      const blocks = assistantBlocks(attempt.streamedReasoning, attempt.streamedText)
+      if (reason.kind === 'completed' && blocks.length > 0) {
+        settleAssistant(events, blocks, time, reason)
+      } else {
+        events.push({ type: 'assistant.attempt.end', attemptId: attempt.attemptId, outcome: 'aborted', turn, step })
+        attempt = undefined
+      }
+    }
+    closeTurn(events, reason, time)
+    return events
+  }
+
+  function setTitle(events: AgentEvent[], updated: SessionLiveInfo['title']): void {
+    if (typeof updated !== 'string' || updated.trim() === '' || updated === title) return
+    title = updated
+    events.push({ type: 'session.title', title, source: 'auto' })
+  }
+
+  function syncInfo(info: SessionLiveInfo | null | undefined): readonly AgentEvent[] {
+    if (info == null) return NO_EVENTS
+    const events: AgentEvent[] = []
+    setTitle(events, info.title)
+    if (typeof info.provider === 'string') provider = info.provider
+    if (typeof info.model === 'string' && info.model.trim() !== '' && info.model !== model) {
+      model = info.model
+      events.push({ type: 'model.changed', model, ...(provider ? { provider } : {}), source: 'settings' })
+    }
+    const capacity = info.context_window ?? info.context_max
+    if (positiveFinite(capacity) && capacity !== contextWindow) {
+      contextWindow = capacity
+      events.push({ type: 'context.capacity', contextWindow })
+    }
+    if (typeof info.running === 'boolean' && (info.running || step === 0)) {
+      setStatus(events, info.running ? 'running' : 'idle')
+    }
+    return events.length > 0 ? events : NO_EVENTS
+  }
+
+  function translate(envelope: GatewayEventEnvelope): TranslatedBatch {
+    const events: AgentEvent[] = []
+    const batch = (wake: TranslatedBatch['wake']): TranslatedBatch => ({ events: events.length > 0 ? events : NO_EVENTS, wake })
+    const payload = envelope.payload ?? {}
+    switch (envelope.type) {
+      case 'message.start':
+        ensureTurn(events, now())
+        return batch('sync')
+      case 'message.delta': {
+        const delta = payload as MessageDeltaPayload
+        if (typeof delta.text !== 'string' || delta.text === '' || !rememberDelta(delta, '')) return batch('none')
+        emitDelta(events, now(), { kind: 'text', text: delta.text }, 1, delta.segment)
+        return batch('frame')
+      }
+      case 'reasoning.delta':
+      case 'thinking.delta':
+      case 'reasoning.available': {
+        const delta = payload as StreamDeltaPayload
+        const text = delta.text ?? delta.delta
+        if (typeof text !== 'string' || text === '' || !rememberDelta(delta, 'r:')) return batch('none')
+        emitDelta(events, now(), { kind: 'reasoning', text }, 0, delta.segment)
+        return batch('frame')
+      }
+      case 'message.interim': {
+        const interim = payload as MessageInterimPayload
+        if (typeof interim.text !== 'string' || interim.text === '' || interim.already_streamed) return batch('none')
+        emitDelta(events, now(), { kind: 'text', text: interim.text }, 1, interim.segment)
+        return batch('frame')
+      }
+      case 'tool.generating':
+        emitDelta(events, now(), { kind: 'other' }, 2)
+        return batch('frame')
+      case 'tool.start': {
+        const tool = payload as ToolStartPayload
+        const time = now()
+        ensureTurn(events, time)
+        advanceStep(events)
+        const { tool_id: callId, name } = tool
+        const argsJson = typeof tool.args_text === 'string' ? tool.args_text : JSON.stringify(tool.args ?? {})
+        openTools.set(callId, { callId, name, startedAt: time })
+        events.push({ type: 'tool.call', seq: nextSeq(), anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time })
+        return batch('sync')
+      }
+      case 'tool.progress': {
+        const { tool_id: callId, message } = payload as ToolProgressPayload
+        const time = now()
+        const tool = openTools.get(callId)
+        const elapsedMs = tool === undefined ? 0 : Math.max(0, time - tool.startedAt)
+        events.push({ type: 'tool.progress', callId, elapsedMs })
+        if (typeof message === 'string' && message.trim() !== '') {
+          events.push({ type: 'tool.output', callId, text: message.endsWith('\n') ? message : `${message}\n`, time })
+        }
+        return batch('frame')
+      }
+      case 'tool.complete': {
+        const tool = payload as ToolCompletePayload
+        const time = now()
+        const callId = tool.tool_id
+        openTools.delete(callId)
+        const result = tool.result
+        const text = typeof tool.result_text === 'string' ? tool.result_text
+          : typeof tool.summary === 'string' ? tool.summary
+            : typeof result === 'string' ? result : result == null ? '' : JSON.stringify(result) ?? ''
+        const isError = tool.is_error === true || (typeof tool.error === 'string' && tool.error.length > 0)
+        ensureTurn(events, time)
+        events.push({
+          type: 'tool.result', seq: nextSeq(), turn, step, callId, isError, time,
+          content: text ? [{ type: 'text', text }] : [], text,
+          ...(isError ? { errorText: tool.error ?? (text || 'Tool execution failed') } : {}),
+        })
+        if (openTools.size === 0) {
+          if (attempt !== undefined) {
+            // The projector drops provisional rows at attempt end. Settle the
+            // commentary leading into the tools before releasing the attempt.
+            const blocks = assistantBlocks(attempt.streamedReasoning, attempt.streamedText)
+            if (blocks.length > 0) settleAssistant(events, blocks, time, { kind: 'completed' })
+            else {
+              events.push({ type: 'assistant.attempt.end', attemptId: attempt.attemptId, turn, step, outcome: 'committed' })
+              attempt = undefined
+            }
+          }
+          toolBatchFinished = true
+        }
+        return batch('sync')
+      }
+      case 'message.complete': {
+        const message = payload as MessageCompletePayload
+        const time = now()
+        const reason = endReason(message)
+        const text = typeof message.text === 'string' ? message.text : attempt?.streamedText ?? ''
+        const reasoning = typeof message.reasoning === 'string' && message.reasoning !== ''
+          ? message.reasoning : attempt?.streamedReasoning ?? ''
+        const blocks = assistantBlocks(reasoning, text)
+        const reuseSuppressed = message.response_reused === true && settledAssistantInTurn && attempt === undefined
+        const shouldSettle = !reuseSuppressed && (blocks.length > 0 || attempt !== undefined)
+        if (shouldSettle || reason.kind !== 'completed') ensureTurn(events, time)
+        if (shouldSettle && blocks.length > 0) advanceStep(events)
+        const usage = toUsage(message.usage)
+        const amount = message.usage?.cost_usd
+        const cost: CostReport | undefined = typeof amount === 'number' && Number.isFinite(amount)
+          ? { amount, currency: 'USD', source: 'backend' } : undefined
+        if (shouldSettle) {
+          settleAssistant(events, blocks, time, reason, usage)
+        } else if (usage !== undefined && step !== 0) {
+          // Book authoritative turn-end usage when no final assistant.message is emitted
+          // (e.g. tool-only turn or response_reused: true).
+          events.push({ type: 'usage', seq: nextSeq(), turn, step, usage, time, ...(model ? { model } : {}) })
+        }
+        if (typeof message.warning === 'string' && message.warning.trim() !== '') {
+          events.push({ type: 'notice', level: 'warning', text: message.warning })
+        }
+        if (step !== 0) closeTurn(events, reason, time, usage, cost)
+        return batch('sync')
+      }
+      case 'status.update': {
+        const status = readStatus(payload as StatusUpdatePayload)
+        if (status !== undefined) setStatus(events, status)
+        return batch(events.length > 0 ? 'sync' : 'none')
+      }
+      case 'session.info': {
+        const infoEvents = syncInfo(payload as SessionLiveInfo)
+        return { events: infoEvents, wake: infoEvents.length > 0 ? 'sync' : 'none' }
+      }
+      case 'session.title':
+        setTitle(events, (payload as SessionTitlePayload).title)
+        return batch(events.length > 0 ? 'sync' : 'none')
+      case 'session.usage': {
+        // Hermes `session.usage` is a cumulative/status-bar mid-turn tick, not a per-step
+        // billing increment. Emit only `context.usage` here so dsh-TUI's `bookUsage()`
+        // does not double-count tokens alongside `message.complete.usage`.
+        const report = payload as SessionUsagePayload
+        const tokens: UsageFields = report.usage ?? report
+        const usage = toUsage(tokens) ?? toUsage(report)
+        const max = tokens.context_window ?? report.context_window ?? tokens.context_max
+        const used = tokens.context_used ?? tokens.total_tokens ?? report.total_tokens ?? tokens.total
+          ?? (usage?.input !== undefined && usage.output !== undefined ? usage.input + usage.output : undefined)
+        if (positiveFinite(max) && typeof used === 'number' && Number.isFinite(used)) {
+          events.push({ type: 'context.usage', used, max })
+        }
+        return batch(events.length > 0 ? 'frame' : 'none')
+      }
+      case 'session.reclaimed': {
+        const text = options.locale?.() === 'zh'
+          ? 'Hermes 已回收此会话。请恢复会话以继续。'
+          : 'Hermes reclaimed this session. Resume it to continue.'
+        events.push({ type: 'notice', level: 'warning', text })
+        return batch('sync')
+      }
+      case 'error':
+      case 'notice': {
+        const { message } = payload as ErrorPayload | NoticePayload
+        if (typeof message === 'string') events.push({ type: 'notice', level: envelope.type, text: message })
+        return batch('sync')
+      }
+      default:
+        options.debug?.(envelope.type)
+        return batch('none')
+    }
+  }
+
+  return {
+    translate, forceCloseTurn, nextSeq, isTurnOpen: () => step !== 0, currentTurn: () => turn, resetStreaming,
+    syncInfo,
+  }
+}

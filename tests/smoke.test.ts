@@ -20,27 +20,27 @@ function makeHost(locale: 'zh' | 'en' = 'en'): BackendHost {
   }
 }
 
-describe('phase 1 plugin entry & manifest parity', () => {
-  test('exports backend identity, idempotent unload hook, and no-op Cordis bundle default', async () => {
+describe('phase 2 plugin entry, launch prefs & manifest parity', () => {
+  test('exports backend identity, launch surface, idempotent unload hook, and no-op Cordis bundle default', async () => {
     expect(backend.id).toBe('hermes')
     expect(backend.id).toBe(HERMES_BACKEND_ID)
     expect(backend.descriptor.label).toBe('Hermes')
     expect(backend.descriptor.label).toBe(HERMES_BACKEND_LABEL)
     expect(typeof backend.detect).toBe('function')
     expect(typeof backend.open).toBe('function')
+    expect(typeof backend.launch?.sessionPrefs).toBe('function')
+    expect(backend.launch?.resumeCommand('sess-abc')).toBe('dsh-tui --backend hermes --resume sess-abc')
     expect(hermesBackendBundle()).toBeUndefined()
 
+    const memPrefs = backend.launch!.sessionPrefs(makeHost('en'))
+    expect(memPrefs.lastSession()).toBeUndefined()
+    memPrefs.setLastSession('sess-mem-1')
+    expect(memPrefs.lastSession()).toBe('sess-mem-1')
+    memPrefs.forget('sess-mem-1')
+    expect(memPrefs.lastSession()).toBeUndefined()
+
     await expect(closeHermesGateway()).resolves.toBeUndefined()
     await expect(closeHermesGateway()).resolves.toBeUndefined()
-  })
-
-  test('open() rejects explicitly in Phase 1 without silently creating a session on resume', async () => {
-    const enHost = makeHost('en')
-    const zhHost = makeHost('zh')
-
-    await expect(backend.open({ kind: 'create', cwd: rootDir }, enHost)).rejects.toThrow(/Phase 1|Phase 2|not implemented/i)
-    await expect(backend.open({ kind: 'resume', sessionId: 'sess-123' }, enHost)).rejects.toThrow(/sess-123/)
-    await expect(backend.open({ kind: 'resume', sessionId: 'sess-456' }, zhHost)).rejects.toThrow(/sess-456/)
   })
 
   test('dsh-plugin.json, cordis.patch.yml, and package.json stay consistent', () => {
@@ -101,7 +101,7 @@ describe('phase 1 plugin entry & manifest parity', () => {
     expect(entry?.spec.label.text).toBe(backend.descriptor.label)
     expect(entry?.spec.shortLabel).toBe('Hermes')
     expect(entry?.spec.product).toBe('hermes')
-    expect(entry?.spec.capabilities).toEqual([])
+    expect(entry?.spec.capabilities).toEqual(['permissions'])
     expect(entry?.spec.grants).toEqual([])
     expect(entry?.spec.unloadExport).toBe('closeHermesGateway')
     expect(entry?.spec.confirmation?.policy).toBe('confirm')

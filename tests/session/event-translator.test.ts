@@ -1,0 +1,261 @@
+import { describe, expect, test } from 'bun:test'
+import { NO_EVENTS } from '../../src/contracts/dsh-tui.js'
+import type { AgentEvent } from '../../src/contracts/dsh-tui.js'
+import { createHermesEventTranslator } from '../../src/session/event-translator.js'
+import type { EventTranslatorOptions, TranslatedBatch } from '../../src/session/event-translator.js'
+
+const TIME = 1000
+const noBatch: TranslatedBatch = { events: NO_EVENTS, wake: 'none' }
+const stepOne = { turn: 1, step: 1 }
+const stepTwo = { turn: 1, step: 2 }
+const attemptOne = { attemptId: 'attempt-1-1', ...stepOne }
+const attemptTwo = { attemptId: 'attempt-1-2', ...stepTwo }
+const running = { type: 'session.status', status: 'running' } as const
+const idle = { type: 'session.status', status: 'idle' } as const
+
+function setup(options: Partial<EventTranslatorOptions> = {}) {
+  const translator = createHermesEventTranslator({ sessionId: 'session-1', now: () => TIME, ...options })
+  const send = (type: string, payload?: unknown) => translator.translate({ type, payload })
+  return { translator, send }
+}
+
+function batch(wake: TranslatedBatch['wake'], ...events: AgentEvent[]): TranslatedBatch {
+  return { wake, events }
+}
+
+describe('Hermes event translator', () => {
+  test('preserves the streamed assistant rows around a tool call and wakes at the source cadence', () => {
+    let time = TIME
+    const { send, translator } = setup({ now: () => time })
+    expect(send('message.start')).toEqual(batch('sync',
+      { type: 'turn.start', turn: 1, origin: 'user', time: TIME },
+      { type: 'step.start', ...stepOne },
+      { type: 'session.status', status: 'running' },
+    ))
+    expect(send('message.start')).toEqual(batch('sync'))
+    expect(send('reasoning.delta', { text: 'Inspect first' })).toEqual(batch('frame',
+      { type: 'assistant.attempt.start', ...attemptOne },
+      { type: 'assistant.delta', attemptId: attemptOne.attemptId, index: 0, time: TIME, delta: { kind: 'reasoning', text: 'Inspect first' } },
+    ))
+    expect(send('message.delta', { text: 'Checking…' })).toEqual(batch('frame',
+      { type: 'assistant.delta', attemptId: attemptOne.attemptId, index: 1, time: TIME, delta: { kind: 'text', text: 'Checking…' } },
+    ))
+    expect(send('tool.generating', { name: 'read' })).toEqual(batch('frame',
+      { type: 'assistant.delta', attemptId: attemptOne.attemptId, index: 2, time: TIME, delta: { kind: 'other' } },
+    ))
+    expect(send('tool.start', { tool_id: 'call-1', name: 'read', args: { path: 'notes' } })).toEqual(batch('sync',
+      { type: 'tool.call', seq: 1, anchor: 'tool-call-1', ...stepOne, callId: 'call-1', name: 'read', argsJson: '{"path":"notes"}', time: TIME },
+    ))
+    time += 50
+    expect(send('tool.progress', { tool_id: 'call-1', message: 'Reading' })).toEqual(batch('frame',
+      { type: 'tool.progress', callId: 'call-1', elapsedMs: 50 },
+      { type: 'tool.output', callId: 'call-1', text: 'Reading\n', time },
+    ))
+    expect(send('tool.complete', { tool_id: 'call-1', result_text: 'contents', summary: 'ignored' })).toEqual(batch('sync',
+      { type: 'tool.result', seq: 2, ...stepOne, callId: 'call-1', isError: false, time, content: [{ type: 'text', text: 'contents' }], text: 'contents' },
+      { type: 'assistant.message', seq: 3, anchor: 'assistant-1-1', ...attemptOne, time, canonical: true, blocks: [{ type: 'reasoning', text: 'Inspect first' }, { type: 'text', text: 'Checking…' }] },
+      { type: 'assistant.attempt.end', outcome: 'committed', ...attemptOne },
+    ))
+    expect(send('message.delta', { text: null })).toEqual(noBatch)
+    expect(send('message.delta', { text: 'Found it.' })).toEqual(batch('frame',
+      { type: 'step.end', ...stepOne },
+      { type: 'step.start', ...stepTwo },
+      { type: 'assistant.attempt.start', ...attemptTwo },
+      { type: 'assistant.delta', attemptId: attemptTwo.attemptId, index: 1, time, delta: { kind: 'text', text: 'Found it.' } },
+    ))
+    expect(send('message.complete', { text: 'Found it.' })).toEqual(batch('sync',
+      { type: 'assistant.message', seq: 4, anchor: 'assistant-1-2', ...attemptTwo, time, blocks: [{ type: 'text', text: 'Found it.' }], canonical: true },
+      { type: 'assistant.attempt.end', outcome: 'committed', ...attemptTwo },
+      { type: 'step.end', ...stepTwo },
+      { type: 'turn.end', turn: 1, reason: { kind: 'completed' }, time },
+      { type: 'session.status', status: 'idle' },
+    ))
+    expect(translator.isTurnOpen()).toBe(false)
+    expect(translator.currentTurn()).toBe(1)
+    expect(translator.nextSeq()).toBe(5)
+  })
+
+  test('deduplicates text and reasoning by turn ID, segment and offset', () => {
+    const { send } = setup()
+    expect(send('message.delta', { text: null, offset: 100 })).toEqual(noBatch)
+    expect(send('message.delta', { text: 'A', offset: 0 }).wake).toBe('frame')
+    expect(send('message.delta', { text: 'duplicate', offset: 0 })).toEqual(noBatch)
+    expect(send('message.delta', { text: 'B', turn_id: 'wire-1', segment: 2, offset: 3 }).wake).toBe('frame')
+    expect(send('message.delta', { text: 'older', turn_id: 'wire-1', segment: 2, offset: 2 })).toEqual(noBatch)
+    expect(send('message.delta', { text: 'C', turn_id: 'wire-1', segment: 3, offset: 0 }).wake).toBe('frame')
+    expect(send('message.delta', { text: 'D', turn_id: 'wire-2', segment: 2, offset: 3 }).wake).toBe('frame')
+    expect(send('thinking.delta', { delta: 'thought', turn_id: 'wire-2', segment: 2, offset: 3 }).wake).toBe('frame')
+    expect(send('reasoning.available', { text: 'duplicate', turn_id: 'wire-2', segment: 2, offset: 3 })).toEqual(noBatch)
+    expect(send('message.interim', { text: 'duplicate', already_streamed: true })).toEqual(noBatch)
+    expect(send('message.interim', { text: 'E' }).wake).toBe('frame')
+    expect(send('message.complete').events[0]).toMatchObject({ blocks: [{ type: 'reasoning', text: 'thought' }, { type: 'text', text: 'ABCDE' }] })
+    expect(send('message.delta', { text: 'new turn', turn_id: 'wire-1', segment: 2, offset: 3 }).wake).toBe('frame')
+  })
+
+  test('retains partial output and maps usage and finite cost on an interrupted completion', () => {
+    const { send } = setup({ initialModel: 'model-a' })
+    send('message.delta', { text: 'Partial reply' })
+    send('reasoning.delta', { text: 'Interim reasoning' })
+    const usage = { input: 5, output: 7, cacheRead: 0, cacheWrite: 2 }
+    expect(send('message.complete', {
+      partial: true, status: 'cancelled', error: 'ignored', warning: 'Turn stopped early',
+      reasoning: 'Final reasoning', usage: { input_tokens: 5, prompt_tokens: 50, completion_tokens: 7, cache_read_tokens: 0, cache_creation_tokens: 2, cost_usd: 0.25 },
+    })).toEqual(batch('sync',
+      { type: 'assistant.message', seq: 1, anchor: 'assistant-1-1', ...attemptOne, time: TIME, model: 'model-a', blocks: [{ type: 'reasoning', text: 'Final reasoning' }, { type: 'text', text: 'Partial reply' }], usage, interrupted: true, canonical: true },
+      { type: 'assistant.attempt.end', ...attemptOne, outcome: 'aborted' },
+      { type: 'notice', level: 'warning', text: 'Turn stopped early' },
+      { type: 'step.end', ...stepOne },
+      { type: 'turn.end', turn: 1, reason: { kind: 'interrupted' }, time: TIME, usage, cost: { amount: 0.25, currency: 'USD', source: 'backend' } },
+      { type: 'session.status', status: 'idle' },
+    ))
+  })
+
+  test('opens and closes a turn for an error-only completion', () => {
+    const { send } = setup()
+    expect(send('message.complete', { status: 'failed', failure_reason: 'Unavailable', usage: { cost_usd: Infinity } })).toEqual(batch('sync',
+      { type: 'turn.start', turn: 1, origin: 'user', time: TIME },
+      { type: 'step.start', ...stepOne },
+      { type: 'session.status', status: 'running' },
+      { type: 'step.end', ...stepOne },
+      { type: 'turn.end', turn: 1, reason: { kind: 'error', message: 'Unavailable' }, time: TIME },
+      { type: 'session.status', status: 'idle' },
+    ))
+    expect(send('message.complete', { error: 'Explicit error' }).events).toContainEqual({
+      type: 'turn.end', turn: 2, reason: { kind: 'error', message: 'Explicit error' }, time: TIME,
+    })
+  })
+
+  test('diffs snapshot fields and shares its cache with live settings updates', () => {
+    const { send, translator } = setup({ initialModel: 'current-model', initialTitle: 'Current title', initialContextWindow: 100 })
+    expect(translator.syncInfo(undefined)).toBe(NO_EVENTS)
+    expect(send('session.info', { title: 'Current title', model: 'current-model', context_max: 100, running: false })).toEqual({ wake: 'sync', events: [idle] })
+    expect(send('session.info', { title: '', model: '', context_window: -1, running: false })).toEqual(noBatch)
+    expect(translator.syncInfo({ title: 'New title', model: 'new-model', provider: 'provider-a', context_max: 200, running: true })).toEqual([
+      { type: 'session.title', title: 'New title', source: 'auto' },
+      { type: 'model.changed', model: 'new-model', provider: 'provider-a', source: 'settings' },
+      { type: 'context.capacity', contextWindow: 200 },
+      running,
+    ])
+    expect(send('session.title', { title: 'New title' })).toEqual(noBatch)
+    expect(send('session.title', { title: 'Renamed' })).toEqual(batch('sync', { type: 'session.title', title: 'Renamed', source: 'auto' }))
+    expect(send('session.info', { model: 'new-model', title: 'Renamed', context_window: 200, running: true })).toEqual(noBatch)
+    expect(send('session.info', { model: 'final-model' })).toEqual(batch('sync', { type: 'model.changed', model: 'final-model', provider: 'provider-a', source: 'settings' }))
+  })
+
+  test('updates status when a recognized value changes', () => {
+    const { send } = setup()
+    expect(send('status.update', { kind: 'lifecycle', text: 'Ready' })).toEqual({ wake: 'sync', events: [idle] })
+    expect(send('status.update', { status: 'thinking' })).toEqual({ wake: 'sync', events: [running] })
+    expect(send('status.update', { kind: 'streaming' })).toEqual(noBatch)
+    expect(send('status.update', { status: 'waiting' })).toEqual(batch('sync', { type: 'session.status', status: 'requires-action' }))
+    expect(send('status.update', { kind: 'heartbeat', text: 'still connected' })).toEqual(noBatch)
+  })
+
+  test('localizes reclaim warnings', () => {
+    expect(setup().send('session.reclaimed')).toEqual(batch('sync', { type: 'notice', level: 'warning', text: 'Hermes reclaimed this session. Resume it to continue.' }))
+    expect(setup({ locale: () => 'zh' }).send('session.reclaimed')).toEqual(batch('sync', { type: 'notice', level: 'warning', text: 'Hermes 已回收此会话。请恢复会话以继续。' }))
+  })
+
+  test('forwards notices and logs only the type of an unknown event', () => {
+    const debug: string[] = []
+    const { send } = setup({ debug: (message) => debug.push(message) })
+    expect(send('error', { message: 'Offline' })).toEqual(batch('sync', { type: 'notice', level: 'error', text: 'Offline' }))
+    expect(send('notice', { message: 'Connected' })).toEqual(batch('sync', { type: 'notice', level: 'notice', text: 'Connected' }))
+    expect(send('gateway.unknown', { ticket: 'private-value' })).toEqual(noBatch)
+    expect(debug).toEqual(['gateway.unknown'])
+  })
+
+  test('reports context.usage on mid-turn session.usage without double-counting incremental usage', () => {
+    const { send } = setup({ initialModel: 'model-a' })
+    expect(send('session.usage', { total_tokens: 0, context_window: 100 })).toEqual(batch('frame', { type: 'context.usage', used: 0, max: 100 }))
+    expect(send('session.usage', { input_tokens: 2 })).toEqual(noBatch)
+    send('message.start')
+    expect(send('session.usage', { context_window: 100, usage: { prompt_tokens: 5, completion_tokens: 4, cache_write_tokens: 1 } })).toEqual(batch('frame',
+      { type: 'context.usage', used: 9, max: 100 },
+    ))
+  })
+
+  test('reads the Hermes status-bar usage payload and books final usage once on message.complete', () => {
+    const { send } = setup()
+    send('message.start')
+    expect(send('session.usage', {
+      usage: { input: 10, output: 2, prompt: 11, completion: 3, total: 12, context_used: 8, context_max: 100, cache_read: 1 },
+    })).toEqual(batch('frame',
+      { type: 'context.usage', used: 8, max: 100 },
+    ))
+    expect(send('message.complete', { text: 'Done', usage: { prompt: 4, completion: 2, cache_write: 0 } }).events[0])
+      .toMatchObject({ type: 'assistant.message', usage: { input: 4, output: 2, cacheWrite: 0 } })
+  })
+
+  test('suppresses duplicate assistant.message on response_reused, books tool-only usage, and advances step for second tool batch', () => {
+    const { send } = setup({ initialModel: 'model-a' })
+    send('message.start')
+    send('message.delta', { text: 'Running tools' })
+    send('tool.start', { tool_id: 't1', name: 'read' })
+    send('tool.complete', { tool_id: 't1', result_text: 'ok' })
+    // Second tool batch without intervening text advances to step 2
+    const secondTool = send('tool.start', { tool_id: 't2', name: 'write' })
+    expect(secondTool.events.map(e => e.type)).toEqual(['step.end', 'step.start', 'tool.call'])
+    expect(secondTool.events[2]).toMatchObject({ type: 'tool.call', step: 2, callId: 't2' })
+    send('tool.complete', { tool_id: 't2', result_text: 'written' })
+    // response_reused: true skips duplicate assistant.message but books turn-end usage via usage event
+    const complete = send('message.complete', {
+      text: 'Running tools',
+      response_reused: true,
+      usage: { input_tokens: 50, output_tokens: 10 },
+    })
+    expect(complete.events.some(e => e.type === 'assistant.message')).toBe(false)
+    expect(complete.events.some(e => e.type === 'usage' && e.usage.input === 50 && e.usage.output === 10)).toBe(true)
+  })
+
+  test('commits streamed text when forceCloseTurn closes with reason completed', () => {
+    const { send, translator } = setup()
+    send('message.delta', { text: 'Partial answer' })
+    const closed = translator.forceCloseTurn({ kind: 'completed' })
+    expect(closed.some(e => e.type === 'assistant.message' && e.blocks[0]?.text === 'Partial answer')).toBe(true)
+    expect(closed.some(e => e.type === 'assistant.attempt.end' && e.outcome === 'committed')).toBe(true)
+    expect(closed.some(e => e.type === 'turn.end' && e.reason.kind === 'completed')).toBe(true)
+  })
+
+  test('keeps parallel tool results on the same step before a completion-only reply', () => {
+    const { send } = setup()
+    send('tool.generating')
+    expect(send('tool.start', { tool_id: 'a', name: 'read', args_text: '[]', args: {} }).events[0])
+      .toMatchObject({ type: 'tool.call', step: 1, argsJson: '[]' })
+    expect(send('tool.start', { tool_id: 'b', name: 'read' }).events[0])
+      .toMatchObject({ type: 'tool.call', step: 1, argsJson: '{}' })
+    expect(send('tool.complete', { tool_id: 'b', result: { value: 123 } })).toEqual(batch('sync',
+      { type: 'tool.result', seq: 3, ...stepOne, callId: 'b', isError: false, time: TIME, content: [{ type: 'text', text: '{"value":123}' }], text: '{"value":123}' },
+    ))
+    expect(send('tool.complete', { tool_id: 'a', is_error: true })).toEqual(batch('sync',
+      { type: 'tool.result', seq: 4, ...stepOne, callId: 'a', isError: true, time: TIME, content: [], text: '', errorText: 'Tool execution failed' },
+      { type: 'assistant.attempt.end', ...attemptOne, outcome: 'committed' },
+    ))
+    expect(send('message.complete', { text: 'Done' }).events.slice(0, 3)).toEqual([
+      { type: 'step.end', ...stepOne },
+      { type: 'step.start', ...stepTwo },
+      { type: 'assistant.message', seq: 5, anchor: 'assistant-1-2', ...attemptTwo, canonical: true, time: TIME, blocks: [{ type: 'text', text: 'Done' }] },
+    ])
+  })
+
+  test('force-closes an open turn and clears the tool and replay state', () => {
+    const { send, translator } = setup()
+    const reason = { kind: 'interrupted' } as const
+    expect(translator.forceCloseTurn(reason)).toBe(NO_EVENTS)
+    send('message.delta', { text: 'before', turn_id: 'wire', offset: 0 })
+    send('tool.start', { tool_id: 'call-1', name: 'read' })
+    expect(translator.forceCloseTurn(reason)).toEqual([
+      { type: 'assistant.attempt.end', ...attemptOne, outcome: 'aborted' },
+      { type: 'step.end', ...stepOne },
+      { type: 'turn.end', turn: 1, reason, time: TIME },
+      idle,
+    ])
+    expect(translator.forceCloseTurn(reason)).toBe(NO_EVENTS)
+    expect(send('tool.progress', { tool_id: 'call-1', message: ' ' })).toEqual(batch('frame', { type: 'tool.progress', callId: 'call-1', elapsedMs: 0 }))
+    expect(send('message.delta', { text: 'after', turn_id: 'wire', offset: 0 }).wake).toBe('frame')
+    expect(translator.currentTurn()).toBe(2)
+    translator.resetStreaming()
+    expect(translator.isTurnOpen()).toBe(false)
+    expect(translator.nextSeq()).toBe(2)
+  })
+})

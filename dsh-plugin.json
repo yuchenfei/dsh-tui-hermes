@@ -29,7 +29,9 @@
           },
           "shortLabel": "Hermes",
           "product": "hermes",
-          "capabilities": [],
+          "capabilities": [
+            "permissions"
+          ],
           "grants": [],
           "unloadExport": "closeHermesGateway",
           "confirmation": {
