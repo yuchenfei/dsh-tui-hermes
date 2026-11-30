@@ -1,0 +1,35 @@
+{
+  "name": "dsh-tui-hermes",
+  "version": "0.1.0",
+  "description": "External dsh-TUI backend plugin driving local Hermes Agent over hermes-gateway-v1",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "exports": {
+    ".": "./dist/backend.js"
+  },
+  "files": [
+    "dist",
+    "dsh-plugin.json",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",
+    "build": "bun run scripts/build.ts",
+    "test": "bun test",
+    "check": "bun run typecheck && bun run build && bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}
