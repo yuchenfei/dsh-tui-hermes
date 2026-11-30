@@ -2,8 +2,8 @@
 
 ## Current State
 
-- **Active Phase**: Phase 0 已完成 → 下一阶段 **Phase 1（插件骨架、Manifest 与宿主准入）**
-- **Next Action**: 从 `../dsh-TUI/src/agent/` 提取公开契约类型至 `src/contracts/dsh-tui.ts`，编写 `dsh-plugin.json`、`cordis.patch.yml`、`src/detect.ts`、`src/backend.ts` 与 `scripts/verify-admission.ts`，并跑通宿主准入验证。
+- **Active Phase**: Phase 1 已完成 → 下一阶段 **Phase 2（Core Chat Loop / MVP）**
+- **Next Action**: 核对 `~/.hermes/hermes-agent/apps/shared/src/gateway-contract.openrpc.json` 精确 schema，依次实现 `src/hermes/{attach,rpc-types,ws-client,pool,replay}.ts`、`src/session/{event-translator,permissions,session}.ts`，补齐 `backend.launch`（宿主 `prepareBackendStartup` 强依赖）与离线 Mock WS 单测，并在 `dsh-plugin.json` 中启用 `capabilities: ["permissions"]`。
 - **Local Host (`DSH_TUI_DIR`)**: `../dsh-TUI`（`@deepseek-harness-tui/dsh-tui@0.20.2`，含 `vendor/dsh-std` 子模块与完整 `pnpm install` 构建产物）
 - **Blockers**: 无
 
@@ -21,10 +21,10 @@
 - [x] 本地 clone `ccch1mneyyy/dsh-TUI` 至 `../dsh-TUI`（含 `git submodule update --init --recursive`）并完成 `pnpm install` & `prepare` 构建
 
 ### Phase 1 — 插件骨架、Manifest 与宿主准入
-- [ ] `src/contracts/dsh-tui.ts` 对齐 `dsh-TUI` 公开类型（零 `@deepseek-ai/*` 依赖）
-- [ ] `dsh-plugin.json` 与 `cordis.patch.yml` 就位
-- [ ] `src/detect.ts`（永不抛错）与 `src/backend.ts` / `src/index.ts`（零 import 副作用、`closeHermesGateway` 幂等）
-- [ ] `bun run verify:admission` 通过：`validateBackendSpec` 零错误、`backendAdmission` 为 `compatible`、`verify-backend-assembly` 通过
+- [x] `src/contracts/dsh-tui.ts` 对齐 `dsh-TUI` 公开类型（零 `@deepseek-ai/*` 依赖）
+- [x] `dsh-plugin.json` 与 `cordis.patch.yml` 就位
+- [x] `src/detect.ts`（永不抛错）与 `src/backend.ts` / `src/index.ts`（零 import 副作用、`closeHermesGateway` 幂等）
+- [x] `bun run verify:admission` 通过：`validateBackendSpec` 零错误、`backendAdmission` 为 `compatible`、`verify-backend-assembly` 通过
 
 ### Phase 2 — Core Chat Loop (MVP)
 - [ ] `src/hermes/attach.ts`（`--start` / `--recover`、ticket 脱敏）
@@ -56,3 +56,8 @@
 - 完成 `ccch1mneyyy/dsh-TUI@main` Seam XIV 与本地 `hermes-agent` OpenRPC（265 方法）源码调研。
 - 通过两轮 `/grill-me` 敲定全部 12 项架构与工程决策，落盘 `docs/implementation-plan.md` 并同步勘误 `docs/design-brief.md`。
 - 建立 `AGENTS.md`、`docs/progress.md`、`README.md` 与 Phase 0 脚手架。
+
+### Session 2 (2026-12-01)
+- 完成 Phase 1：从 `../dsh-TUI` 提取 95 项公开契约类型与 27 项能力名至 `src/contracts/dsh-tui.ts`（零外部依赖）；落盘 `dsh-plugin.json`（`capabilities: []`）与 `cordis.patch.yml`（`[]`）；实现 `src/detect.ts`、`src/backend.ts`、`src/index.ts`、`scripts/verify-admission.ts` 与 `tests/{detect,smoke}.test.ts`（67 项离线单测）。
+- 通过 `agy` 独立代码审查（0 Blocker / 0 Major），修复 6 项 Minor 与 1 项 Suggestion（Windows `.cmd`/`.bat` ComSpec 探测、POSIX `~\` 路径归一化、4 段数字版本正则边界、`verify-admission.ts` 精确 realpath 懒加载校验、外层 `HERMES_*` env 沙箱隔离与子进程报错格式、`backend.ts` locale 归一化）。
+- 全量通过 `bun run check`（`typecheck`、`build`、67 tests）与 `bun run verify:admission`（Node ≥ 24.9.0 零副作用导入、`projectManifest`、`validateBackendSpec`、`backendAdmission === compatible`、真实 Cordis + Loader 装配与懒加载校验、`probeKernels` + `buildKernelCatalog`、宿主 `verify-backend-assembly.ts`）。

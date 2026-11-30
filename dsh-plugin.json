@@ -1,0 +1,44 @@
+{
+  "$schema": "urn:dsh-std:community-draft:dsh-plugin:0.15",
+  "manifestVersion": "0.15",
+  "id": "dev.yuchenfei.dsh-tui-hermes",
+  "name": "Hermes Backend",
+  "version": "0.1.0",
+  "facets": {
+    "host": {
+      "entry": "dist/backend.js",
+      "apiVersion": "v1alpha1"
+    }
+  },
+  "requires": {
+    "contracts": []
+  },
+  "permissions": [],
+  "contributes": {
+    "commands": [],
+    "x-dsh-tui": [
+      {
+        "apiVersion": "tui.dsh/v1alpha1",
+        "kind": "Backend",
+        "id": "dev.yuchenfei.dsh-tui-hermes",
+        "name": "hermes_backend",
+        "spec": {
+          "id": "hermes",
+          "label": {
+            "text": "Hermes"
+          },
+          "shortLabel": "Hermes",
+          "product": "hermes",
+          "capabilities": [],
+          "grants": [],
+          "unloadExport": "closeHermesGateway",
+          "confirmation": {
+            "policy": "confirm"
+          }
+        }
+      }
+    ]
+  },
+  "subscriptions": [],
+  "license": "MIT"
+}

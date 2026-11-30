@@ -1,0 +1,4 @@
+# `dsh.bundle.patch` makes this package a profile layer so dsh-TUI includes it
+# in `dsh.profile.bundles` and discovers its `dsh-plugin.json` Backend entry.
+# No Cordis plugin rows are patched: registration happens via `dsh-plugin.json`.
+[]

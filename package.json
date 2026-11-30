@@ -25,6 +25,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",
     "build": "bun run scripts/build.ts",
     "test": "bun test",
+    "verify:admission": "bun run scripts/verify-admission.ts",
     "check": "bun run typecheck && bun run build && bun test"
   },
   "devDependencies": {
