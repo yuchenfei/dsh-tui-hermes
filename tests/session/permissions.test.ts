@@ -61,6 +61,7 @@ describe('Hermes permission views', () => {
   test.each(locales)('orders and labels all four choices in %s', (locale, sessionLabel, alwaysLabel) => {
     const { bridge, events } = setup(locale)
     bridge.handleCanonicalRequest({
+      kind: 'approval',
       prompt_id: 'prompt',
       choices: ['deny', 'once', 'unexpected', 'always', 'session', 'once'],
       command: 'show status',

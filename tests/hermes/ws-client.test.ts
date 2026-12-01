@@ -32,6 +32,7 @@ describe('HermesGatewayClient', () => {
       expect(client.authorityEpoch).toBe(1)
       expect(client.creationContract?.sources).toContain('tui')
       expect(gateway.attachCalls).toEqual(['start'])
+      expect(gateway.rpcCalls.some(c => c.method === 'client.capabilities' && c.params.server_requests === true)).toBe(true)
 
       const combinedLogs = debugLogs.join('\n')
       expect(combinedLogs).not.toContain('secret-ticket')
@@ -164,6 +165,9 @@ describe('HermesGatewayClient', () => {
       await waitFor(() => reconnectedCount === 1 && client.connected)
       expect(gateway.attachCalls).toEqual(['start', 'recover'])
       expect(gateway.sockets).toHaveLength(2)
+      const capCalls = gateway.rpcCalls.filter(c => c.method === 'client.capabilities' && c.params.server_requests === true)
+      expect(capCalls).toHaveLength(2)
+      expect(capCalls.map(c => c.connectionIndex)).toEqual([0, 1])
     } finally {
       await client.close()
     }
@@ -306,6 +310,56 @@ describe('HermesGatewayClient', () => {
       expect((caught as JsonRpcGatewayError).data).toEqual({ reason: 'not_found' })
     } finally {
       await client.close()
+    }
+  })
+
+  test('tolerates -32601 on client.capabilities but fails canonical connect on non--32601 errors or mid-handshake drop', async () => {
+    const gateway1 = createMockGateway({ canonical: true })
+    gateway1.onRpc('client.capabilities', () => {
+      throw Object.assign(new Error('Method not found: client.capabilities'), { code: -32601 })
+    })
+    const client1 = createHermesGatewayClient({
+      attach: gateway1.attach,
+      WebSocketCtor: gateway1.WebSocketCtor,
+      heartbeatIntervalMs: 0,
+    })
+    try {
+      await client1.connect()
+      expect(client1.connected).toBe(true)
+      expect(client1.isCanonical).toBe(true)
+    } finally {
+      await client1.close()
+    }
+
+    const gateway2 = createMockGateway({ canonical: true })
+    gateway2.onRpc('client.capabilities', () => {
+      throw Object.assign(new Error('internal error'), { code: -32603 })
+    })
+    const client2 = createHermesGatewayClient({
+      attach: gateway2.attach,
+      WebSocketCtor: gateway2.WebSocketCtor,
+      heartbeatIntervalMs: 0,
+    })
+    try {
+      await expect(client2.connect()).rejects.toThrow(/internal error/i)
+    } finally {
+      await client2.close()
+    }
+
+    const gateway3 = createMockGateway({ canonical: true })
+    gateway3.onRpc('client.capabilities', () => {
+      gateway3.dropCurrentConnection(1006, 'dropped during capability handshake')
+      return new Promise(() => {})
+    })
+    const client3 = createHermesGatewayClient({
+      attach: gateway3.attach,
+      WebSocketCtor: gateway3.WebSocketCtor,
+      heartbeatIntervalMs: 0,
+    })
+    try {
+      await expect(client3.connect()).rejects.toThrow(/closed/i)
+    } finally {
+      await client3.close()
     }
   })
 })

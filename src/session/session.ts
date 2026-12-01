@@ -1072,7 +1072,7 @@ export async function openHermesSession(
     },
 
     async submit(
-      input: AgentInput,
+      rawInput: AgentInput,
       placement: SubmitPlacement,
     ): Promise<{ readonly accepted: boolean; readonly reason?: string; readonly dropped?: boolean }> {
       if (disposing || status === 'disposed') {
@@ -1081,6 +1081,13 @@ export async function openHermesSession(
       if (client.isPermanentlyFailed) {
         throw new Error('Hermes gateway connection is permanently unavailable')
       }
+
+      const messageId = typeof rawInput.clientMessageId === 'string' && rawInput.clientMessageId.trim() !== ''
+        ? rawInput.clientMessageId
+        : genId()
+      const input: AgentInput = rawInput.clientMessageId === messageId
+        ? rawInput
+        : { ...rawInput, clientMessageId: messageId }
 
       const text = extractInputText(input)
       const hasImages = Array.isArray(input.images) && input.images.length > 0

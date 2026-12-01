@@ -33,7 +33,7 @@ function setup(canonical = true) {
 }
 
 function calls(gateway: MockGateway) {
-  return gateway.rpcCalls.filter(call => call.method !== 'runtime.describe')
+  return gateway.rpcCalls.filter(call => call.method !== 'runtime.describe' && call.method !== 'client.capabilities')
     .map(({ method, params }) => ({ method, params }))
 }
 

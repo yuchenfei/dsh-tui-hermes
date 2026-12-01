@@ -1028,4 +1028,59 @@ describe('openHermesSession — Phase 3 capabilities & history integration', () 
       await client.close()
     }
   })
+
+  test('normalizes missing or empty clientMessageId consistently across prompt.submit, user.message, trackedQueue, and cancel', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway, { execution_generation: 2 })
+    let nextGenId = 0
+    const submittedInputs: Array<{ input_id?: unknown; queued?: unknown }> = []
+    gateway.onRpc('prompt.submit', params => {
+      submittedInputs.push({ input_id: params.input_id, queued: params.queued })
+      return params.queued
+        ? { status: 'queued', execution_generation: 2 }
+        : { status: 'started', execution_generation: 2 }
+    })
+    gateway.onRpc('session.interrupt', () => ({ status: 'interrupted', execution_generation: 2 }))
+
+    const session = await openHermesSession(
+      { kind: 'create', cwd: '/workspace/app' },
+      makeHost(),
+      { lease, requestIdGenerator: () => `gen-${++nextGenId}` },
+    )
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    await waitFor(() => events.some(e => e.type === 'session.ready'))
+
+    try {
+      const turnRes = await session.submit({ text: 'first turn', clientMessageId: '' }, 'turn')
+      expect(turnRes).toEqual({ accepted: true })
+
+      const followRes = await session.submit({ text: 'queued follow-up', clientMessageId: '   ' }, 'followup')
+      expect(followRes).toEqual({ accepted: true })
+
+      expect(submittedInputs).toHaveLength(2)
+      const turnId = submittedInputs[0]!.input_id
+      const followId = submittedInputs[1]!.input_id
+      expect(typeof turnId).toBe('string')
+      expect(typeof followId).toBe('string')
+      expect(turnId).not.toBe('')
+      expect(followId).not.toBe('')
+      expect(turnId).not.toBe(followId)
+
+      const userMsg = events.find(e => e.type === 'user.message')
+      expect(userMsg).toMatchObject({ type: 'user.message', id: turnId, anchor: `user-${String(turnId)}` })
+
+      const pendingEvt = events.findLast(e => e.type === 'pending.changed')
+      expect(pendingEvt).toMatchObject({
+        type: 'pending.changed',
+        items: [{ id: followId, text: 'queued follow-up', placement: 'followup' }],
+      })
+
+      const receipt = await session.cancel('interrupt')
+      expect(receipt).toEqual({ outcome: 'unknown', stillQueued: [String(followId)] })
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
 })

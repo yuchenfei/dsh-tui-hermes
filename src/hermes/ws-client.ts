@@ -295,7 +295,7 @@ export class HermesGatewayClient {
     if (this.disposed) {
       throw new Error(`Hermes gateway client is closed (${method})`)
     }
-    if (!this.connected) {
+    if (!this.connected || this.connectFlight !== null) {
       await this.connect()
     }
     return this.sendRpc<T>(method, params, options.timeoutMs ?? this.requestTimeoutMs)
@@ -413,6 +413,13 @@ export class HermesGatewayClient {
     await this.negotiateRuntime(ws, generation)
     if (this.disposed || generation !== this.connectGeneration || this.ws !== ws) {
       throw new Error('Hermes gateway socket closed during handshake')
+    }
+
+    // Advertise server->client request support (`approval`, `clarify`, etc.) on every connection;
+    // gateways without this advertisement fail-fast server requests instead of delivering them.
+    await this.advertiseClientCapabilities(ws, generation)
+    if (this.disposed || generation !== this.connectGeneration || this.ws !== ws) {
+      throw new Error('Hermes gateway socket closed during capability advertisement')
     }
 
     this.startHeartbeat(ws)
@@ -547,6 +554,22 @@ export class HermesGatewayClient {
         return
       }
       throw error
+    }
+  }
+
+  private async advertiseClientCapabilities(ws: WebSocketLike, generation: number): Promise<void> {
+    try {
+      await this.sendRpc('client.capabilities', { server_requests: true }, Math.min(this.connectTimeoutMs, 10_000))
+    } catch (error) {
+      if (this.disposed || generation !== this.connectGeneration || this.ws !== ws) return
+      if (isMethodNotFoundError(error)) {
+        this.safeDebug('hermes-ws: client.capabilities unsupported (-32601); continuing without advertisement')
+        return
+      }
+      if (this._isCanonical) {
+        throw error
+      }
+      this.safeWarn(`Hermes gateway client.capabilities failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 

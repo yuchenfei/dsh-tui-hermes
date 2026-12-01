@@ -199,6 +199,19 @@ export class MockGateway {
         },
       }
     })
+
+    this.onRpc('client.capabilities', () => {
+      if (!this.canonical) {
+        const err = Object.assign(new Error('Method not found: client.capabilities'), { code: -32601 })
+        throw err
+      }
+      return {
+        server_requests: ['approval', 'clarify'],
+        declines_not_shown: true,
+        canonical_clarify_batch: true,
+        client_activity: false,
+      }
+    })
   }
 
   get latestSocket(): MockServerSocket | undefined {

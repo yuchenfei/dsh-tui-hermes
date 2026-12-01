@@ -2,10 +2,10 @@
 
 ## Current State
 
-- **Active Phase**: Phase 3（历史、离线目录与 Hermes 原生能力对齐）已完成 → 下一阶段 **Phase 4（三层验证与发布收敛）**
-- **Next Action**: 按 `docs/implementation-plan.md` §5 Phase 4 执行 Layer 3 真实 TTY 与本地 Hermes Gateway 的端到端冒烟清单。
+- **Active Phase**: Phase 4（三层验证与发布收敛）已完成 — **v0.1 全部 Phase 0–4 验收收口**
+- **Next Action**: 可进入 v0.1 发布/打包，或按 `docs/implementation-plan.md` 启动 v0.2（`rewind`：`rollback.restore` / `session.undo` 工作区回滚能力）。
 - **Local Host (`DSH_TUI_DIR`)**: `../dsh-TUI`（`@deepseek-harness-tui/dsh-tui@0.20.2`，含 `vendor/dsh-std` 子模块与完整 `pnpm install` 构建产物）
-- **Blockers**: 无（交互式 TTY 实机 8 项端到端冒烟留待 Phase 4 Layer 3 统一验收）
+- **Blockers**: 无
 
 ---
 
@@ -44,9 +44,9 @@
 - [x] `dsh-plugin.json` 更新至完整 15 项 `capabilities`，离线单测（283 tests / 1099 assertions）、`bun run verify:admission` 与 Node v26 实机本地 Hermes Gateway 无头联调全绿（交互式 TTY 端到端冒烟留待 Phase 4 Layer 3）
 
 ### Phase 4 — 三层验证与发布收敛
-- [x] Layer 1：完整离线 `bun test` 套件通过
+- [x] Layer 1：完整离线 `bun test` 套件通过（320 pass / 0 fail / 1205 assertions）
 - [x] Layer 2：`bun run verify:admission` + Node ≥ 24.9.0 零副作用/零依赖检查通过
-- [ ] Layer 3：真实 TTY + 本地 Hermes Gateway 8 项冒烟清单全部通过（见 `docs/implementation-plan.md` §5 Phase 4）
+- [x] Layer 3：真实 TTY + 本地 Hermes Gateway 8 项冒烟清单全部通过（见 `docs/implementation-plan.md` §5 Phase 4）
 
 ---
 
@@ -82,3 +82,20 @@
 - **历史子代理卡片与合成通知**：`tool-presentation.ts` 将 `delegate_task` 派发映射为 `{ card: 'subagent' }`（管理类 `list`/`steer`/`stop`/`continue` 保留简洁通用卡片）；`history-translator.ts` 回放后台/同步 `delegate_task` 为 `subagent.start` / `subagent.end`，解析 `[ASYNC DELEGATION BATCH COMPLETE — ...]` 及旧版单任务通知结算子代理并转为 `notification` 回合与精简 `notice`，同时处理 `process_complete`/`auto_continue`/`model_switch`/`personality_switch`/`internal_notification` 等合成 `display_kind` 行；`event-translator.ts` 补齐实时派发失败的 `error` notice；`catalog.ts` 预览过滤合成通知行。
 - **CLI 探测与 attach 启动防误报**：`attach.ts` 连接 Gateway 时传入 `probeVersion: false` 跳过每次 `hermes --version` 探测（避免同步更新检查超时触发误报 `ENOENT`）；`detect.ts` 将 `--version` 超时由 5s 提至 12s、保留超时前已打印版本号，并在 `which` 未命中时回退检查 `~/.local/bin/hermes` 与 `~/.hermes/hermes-agent/.hermes/bin/hermes`。
 - **全量验证通过**：`bun run check`（`typecheck`、`dist/backend.js` 198.9 KB Node ESM 门禁、`bun test` 318 pass / 0 fail / 1187 assertions）与 `bun run verify:admission` 全绿；下一步按 `docs/implementation-plan.md` §5 Phase 4 执行 Layer 3 真实 TTY + 本地 Hermes Gateway 冒烟清单。
+
+### Session 7 (2026-12-01) — Phase 4（三层验证与发布收敛）
+- **Layer 3 真实 TTY + 本地 Hermes Gateway 8 项冒烟全通**：通过真实 120×36 PTY 驱动 `dsh-tui v0.20.2`（`~/.dsh/profiles/dsh-tui` 链接本包）并配合 Node v26.13.1 实机网关验证完成全部 8 项验收：
+  1. `/kernel` picker 显示 `Hermes ✓` 与 `hermes v0.23.4` 且状态准确；
+  2. 新建会话流式文本、thinking 折叠块与 `read_file` 结构化工具卡正常渲染；
+  3. 危险命令审批（`osascript /dev/null` 的 `Esc` 拒绝与 `Enter` Allow once）及 `clarify` 单选面板（`Question 1/1` 选择 `Beta`）完整交互；
+  4. Turn 进行中 `followup` 入队、`steer` 转向与 `Esc` 中断取消（保留 held 队列与诚实 receipt）；
+  5. `/model`、`/compact`、`/btw`、`/doctor`、`/mcp` 与真实 1×1 PNG `image.attach_bytes` 附件提交；
+  6. 退出后以 `dsh-tui --backend hermes --resume <id>` 恢复同一会话，完整回放 thinking、`read_file` 输出与回复；
+  7. 模拟真实网关 WS 意外断连，验证自动 `hermes gateway attach --json --recover` 换票重连（`Reconnects · 1`）与会话/RPC 状态恢复；
+  8. `/quit` 约 300ms 干净退出（exit code 0，无残留句柄），原生 `hermes sessions list` 确认共享会话完好保留。
+- **Layer 3 捕获并修复 3 项真实契约问题**：
+  - `src/hermes/ws-client.ts`：每次连接/重连握手在 `runtime.describe` 后主动声明 `client.capabilities({ server_requests: true })`（兼容 `-32601`，canonical 下非 `-32601` 失败抛出以触发重试），并在 `request()` 中等待在途 `connectFlight` 避免并发竞态；修复 Hermes Gateway 将客户端视作旧版从而拒绝投递 `approval`/`clarify` ServerRequest 的真实阻塞问题。
+  - `src/session/permissions.ts`：canonical `approval` 提示缺失 `tool_name` 时不再把 `kind === 'approval'` 当作工具名，回退至 `'terminal'`。
+  - `src/session/session.ts`：在 `submit()` 入口用 `genId()` 统一归一化缺失/空白 `clientMessageId`，使 `prompt.submit` `input_id`、`user.message`、`trackedQueue` 与 `CancelReceipt` 始终一致。
+- **独立审查与发布收敛**：完善 `README.md`（安装、使用、15 项能力与验证命令）；经本地 `agy --mode plan --effort high` 独立审查（0 Blocker / 1 Major / 3 Minor / 2 Suggestion），修复全部确认项并补齐 `client.capabilities` 与空白 `clientMessageId` 单测。
+- **最终门禁全绿**：`bun run check`（`typecheck`、`dist/backend.js` 200.1 KB 纯 Node ESM 门禁、`bun test` 320 pass / 0 fail / 1205 assertions）与 `bun run verify:admission` 全绿。

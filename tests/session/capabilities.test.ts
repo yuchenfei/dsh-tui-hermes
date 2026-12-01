@@ -41,7 +41,9 @@ async function fixture(canonical = true, overrides: Partial<HermesCapabilitiesDe
   return {
     controller, cap: controller.capability, gateway, client, state, batches,
     events: () => batches.flatMap(batch => batch.events),
-    calls: () => gateway.rpcCalls.slice(1).map(({ method, params }) => [method, params]),
+    calls: () => gateway.rpcCalls
+      .filter(call => call.method !== 'runtime.describe' && call.method !== 'client.capabilities')
+      .map(({ method, params }) => [method, params]),
   }
 }
 

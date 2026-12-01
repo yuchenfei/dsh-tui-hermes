@@ -79,7 +79,7 @@ function approvalView(requestId: string, details: ApprovalDetails, locale: Backe
 
   const defaultToolName = isEdit
     ? 'edit'
-    : (typeof kind === 'string' && kind.length > 0 ? kind : 'terminal')
+    : (typeof kind === 'string' && kind.length > 0 && kind !== 'approval' ? kind : 'terminal')
   const effectiveCommand = typeof command === 'string' && command.length > 0
     ? command
     : (typeof host === 'string' && host.length > 0 ? host : undefined)
