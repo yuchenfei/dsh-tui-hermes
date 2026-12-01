@@ -7,7 +7,25 @@ import hermesBackendBundle, {
   HERMES_BACKEND_ID,
   HERMES_BACKEND_LABEL,
 } from '../src/index.ts'
-import type { BackendHost } from '../src/contracts/dsh-tui.ts'
+import { BACKEND_CAPABILITY_NAMES, type BackendHost } from '../src/contracts/dsh-tui.ts'
+
+const EXPECTED_PHASE3_CAPABILITIES = [
+  'permissions',
+  'questions',
+  'models',
+  'effort',
+  'compact',
+  'fork',
+  'subagents',
+  'transcript',
+  'mcp',
+  'sideQuery',
+  'rename',
+  'images',
+  'commands',
+  'context',
+  'diagnostics',
+] as const
 
 const rootDir = resolve(import.meta.dir, '..')
 
@@ -20,14 +38,20 @@ function makeHost(locale: 'zh' | 'en' = 'en'): BackendHost {
   }
 }
 
-describe('phase 2 plugin entry, launch prefs & manifest parity', () => {
-  test('exports backend identity, launch surface, idempotent unload hook, and no-op Cordis bundle default', async () => {
+describe('phase 3 plugin entry, catalog, launch prefs & manifest parity', () => {
+  test('exports backend identity, lazy catalog, launch surface, idempotent unload hook, and no-op Cordis bundle default', async () => {
     expect(backend.id).toBe('hermes')
     expect(backend.id).toBe(HERMES_BACKEND_ID)
     expect(backend.descriptor.label).toBe('Hermes')
     expect(backend.descriptor.label).toBe(HERMES_BACKEND_LABEL)
     expect(typeof backend.detect).toBe('function')
     expect(typeof backend.open).toBe('function')
+    expect(backend.catalog?.deleteAction).toBe('archive')
+    expect(typeof backend.catalog?.list).toBe('function')
+    expect(typeof backend.catalog?.preview).toBe('function')
+    expect(typeof backend.catalog?.rename).toBe('function')
+    expect(typeof backend.catalog?.delete).toBe('function')
+    expect(typeof backend.catalog?.snapshotKey?.()).toBe('string')
     expect(typeof backend.launch?.sessionPrefs).toBe('function')
     expect(backend.launch?.resumeCommand('sess-abc')).toBe('dsh-tui --backend hermes --resume sess-abc')
     expect(hermesBackendBundle()).toBeUndefined()
@@ -101,7 +125,8 @@ describe('phase 2 plugin entry, launch prefs & manifest parity', () => {
     expect(entry?.spec.label.text).toBe(backend.descriptor.label)
     expect(entry?.spec.shortLabel).toBe('Hermes')
     expect(entry?.spec.product).toBe('hermes')
-    expect(entry?.spec.capabilities).toEqual(['permissions'])
+    expect(entry?.spec.capabilities).toEqual([...EXPECTED_PHASE3_CAPABILITIES])
+    expect(entry?.spec.capabilities.every(cap => BACKEND_CAPABILITY_NAMES.includes(cap))).toBe(true)
     expect(entry?.spec.grants).toEqual([])
     expect(entry?.spec.unloadExport).toBe('closeHermesGateway')
     expect(entry?.spec.confirmation?.policy).toBe('confirm')

@@ -2,10 +2,10 @@
 
 ## Current State
 
-- **Active Phase**: Phase 2（Core Chat Loop / MVP）已完成 → 下一阶段 **Phase 3（历史、离线目录与 Hermes 原生能力对齐）**
-- **Next Action**: 从 `src/catalog/catalog.ts`（懒连 WS、`projects.for_cwd`+`projects.project_sessions` / `session.list`、`history` 预览、`title`、`archive`）与 `src/session/history-translator.ts`（`session.history` → `AgentEvent[]` + `transcript` 窗口分页）开始推进 Phase 3，随后依次实现 `questions`、`models`/`effort`/`commands`、`compact`/`fork`/`rename`/`sideQuery`、`subagents`/`context`/`mcp`/`images`/`diagnostics` 并同步更新 `dsh-plugin.json` 至 15 项 `capabilities`。
+- **Active Phase**: Phase 3（历史、离线目录与 Hermes 原生能力对齐）已完成 → 下一阶段 **Phase 4（三层验证与发布收敛）**
+- **Next Action**: 推进 Phase 4 三层验证与发布收敛：补齐 Layer 1 边界/异常路径离线测试覆盖、确认 Layer 2 `bun run verify:admission` 与 Node ≥ 24.9.0 零依赖/零副作用门禁，并按 `docs/implementation-plan.md` §5 Phase 4 执行 Layer 3 真实 TTY + 本地 Hermes Gateway 8 项端到端冒烟清单（含 `/model`、`/compact`、`/btw`、图片粘贴、Hermes 专属斜杠命令、多题 `clarify`、危险命令审批弹窗、`/doctor`、MCP、gateway 重启 `--recover` 与干净退出）。
 - **Local Host (`DSH_TUI_DIR`)**: `../dsh-TUI`（`@deepseek-harness-tui/dsh-tui@0.20.2`，含 `vendor/dsh-std` 子模块与完整 `pnpm install` 构建产物）
-- **Blockers**: 无（交互式 TTY 实机多轮对话与危险命令审批弹窗将在 Phase 4 Layer 3 实机冒烟清单中完成）
+- **Blockers**: 无（交互式 TTY 实机 8 项端到端冒烟留待 Phase 4 Layer 3 统一验收）
 
 ---
 
@@ -35,13 +35,13 @@
 - [x] 离线 Mock WS 单测全绿（192 tests / 716 assertions）+ `bun run verify:admission` 通过 + Node v26 实机本地 Hermes v0.23.4 Gateway 无头联调通过（`create` / `dispose` / `resume` / 缺失会话严格报错 / `closeHermesGateway` 零残留退出）；交互式 TTY 审批弹窗实机冒烟留待 Phase 4 Layer 3 统一验证
 
 ### Phase 3 — 历史、离线目录与 Hermes 原生能力对齐
-- [ ] `src/catalog/catalog.ts`（懒连 WS、`projects.for_cwd`+`projects.project_sessions` / `session.list`、`history` 预览、`title`、`archive`）与 `src/prefs.ts`（`host.dataDir` 降级）
-- [ ] `src/session/history-translator.ts` 与 `transcript` 窗口分页
-- [ ] `src/session/questions.ts`（`clarify` + `clarify.lock`）
-- [ ] `models` + `effort` + `commands`（`commands.catalog` 冲突过滤 + `command.dispatch`/`slash.exec`）
-- [ ] `compact`、`fork`、`rename`、`sideQuery`（`prompt.btw` + `btw.complete`）
-- [ ] `subagents`（`list`/`interrupt`/`tail`，不伪造 `history`）、`context`、`mcp`、`images`（`image.attach_bytes`）、`diagnostics`
-- [ ] `dsh-plugin.json` 更新至完整 15 项 `capabilities` 且通过准入一致性检查
+- [x] `src/catalog/catalog.ts`（懒连 WS、`projects.for_cwd`+`projects.project_sessions` / `session.list`、`session.transcript`/`session.history` 预览、`session.mutate`/`session.title` 重命名、`session.mutate`/`session.archive` 归档 + `deleteAction: 'archive'`）与 `src/prefs.ts`（`host.dataDir` 降级）
+- [x] `src/session/history-translator.ts` 与 `transcript` 窗口分页（`session.history` / `display_messages` → `AgentEvent[]`、稳定 `anchor` 与 live `seq`/`turn` 计数续接）
+- [x] `src/session/questions.ts`（canonical `clarify.request`/`clarify.respond`/`clarify.settled` + ServerRequest batch `clarify` + `clarify.lock` 全题锁答含 `null` 跳过 + `request.cancel` + dispose 本地撤回）
+- [x] `models` + `effort` + `commands`（`model.options`、`session.mutate`/`config.set`、68 项 `dsh-TUI` 冲突过滤、`command.dispatch`/`slash.exec` 拦截 `turn`/`followup`/`now`、`skills.changed` → `commands.changed`）
+- [x] `compact`、`fork`、`rename`、`sideQuery`（`session.mutate` revision/generation fence 自动重试、`prompt.btw` + `btw.complete` 含早到缓冲与 `AbortSignal`）
+- [x] `subagents`（`subagent.list`/`interrupt`/`tail` + 断连重连终态回收，不伪造 `history`）、`context`（`session.stats`/`session.usage` + `session.context_breakdown`）、`mcp`（只读 `mcp.servers.status`）、`images`（`image.attach_bytes` + canonical `prompt.submit.attachments`）、`diagnostics`（中英本地化 `/doctor` 行）
+- [x] `dsh-plugin.json` 更新至完整 15 项 `capabilities`，离线单测（283 tests / 1099 assertions）、`bun run verify:admission` 与 Node v26 实机本地 Hermes Gateway 无头联调全绿（交互式 TTY 端到端冒烟留待 Phase 4 Layer 3）
 
 ### Phase 4 — 三层验证与发布收敛
 - [ ] Layer 1：完整离线 `bun test` 套件通过
@@ -66,3 +66,9 @@
 - 完成 Phase 2（Core Chat Loop / MVP）：核对本地 `hermes-agent` canonical 契约（`tui_gateway/contracts/canonical_sessions.py`、`gateway/session_controls.py`、`session_pending_controls.py`、`session_busy_controls.py`）与 `dsh-TUI` `projection.ts`/`interaction.ts`/`backends.ts`，实现 `src/hermes/{rpc-types,attach,ws-client,pool,replay}.ts`、`src/session/{event-translator,permissions,session}.ts`、`src/prefs.ts`，更新 `src/backend.ts`（接入 `open`、`launch`、`closeHermesGateway`）与 `dsh-plugin.json`（启用 `capabilities: ["permissions"]`），补齐 `tests/helpers/mock-gateway.ts` 及全套离线单测。
 - 经本地 `agy --mode plan --effort high` 独立代码审查（0 Blocker / 8 Major / 6 Minor / 3 Suggestion），逐条核实并修复确认成立的问题：断连时 ServerRequest 响应不锁死 ID、重连 `session.events.since` 期间缓冲实时事件防漏序、`subscribe()` backlog 严格 FIFO 与异常隔离、`session.usage` 仅发 `context.usage` 避免 `bookUsage()` 重复计数与无正文回合 usage 补记、`session.steer` 仅在 `delivered === false`（或 legacy）时置 `dropped: true`、canonical `followup` 立即启动/认领与 `user.message` 发射、legacy resnapshot 同步 epoch 及 `forceCloseTurn(completed)` 提交已流式内容、`response_reused` 去重与二次工具批次步进、`runtime.describe` 瞬时错误防误降级、`connect()` 失败恢复重连调度、`resnapshotSession` dispose 保护、pool 刷新最新 host/env、以及 `permissions.ts` `storedSessionId` 与 `network`/`access` 视图对齐。
 - 全量验证通过：`bun run check`（`typecheck`、`build`、192 tests / 716 assertions 全绿）、`bun run verify:admission` 全绿，以及 Node v26 下 `dist/backend.js` 对接本机真实 Hermes v0.23.4 Gateway 联调（`attach` → `session.create` → `dispose` → `session.resume` → 缺失会话拒绝 → `closeHermesGateway` 零残留退出）。
+
+### Session 4 (2026-12-01)
+- 完成 Phase 3（历史、离线目录与 Hermes 原生能力对齐）：先核对本地 `hermes-agent` canonical/legacy 真实源码与 `../dsh-TUI` Seam XIV 消费行为，扩展 `src/hermes/rpc-types.ts`，实现 `src/catalog/catalog.ts`、`src/session/history-translator.ts`、`src/session/questions.ts`、`src/session/capabilities.ts`，接入 `src/session/session.ts`、`src/session/event-translator.ts`、`src/backend.ts` 并将 `dsh-plugin.json` 升级至全部 15 项 `capabilities`。
+- 经本地 `agy --mode plan --effort high` 独立代码审查（1 Blocker / 4 Major / 4 Minor / 2 Suggestion），逐条核实并修复所有确认问题：将斜杠命令拦截放开至 `placement !== 'steer'`（修复 `dsh-TUI` 默认 `'followup'` 提交路径无法触发 Hermes 斜杠命令的 Blocker）、`clarify.lock` 显式锁答跳过题（`null`）防止多题卡死、`hydrateSubagents` 回收断连期间终结/消失的子代理、增量 replay 遇挂起问题自动回退 `resnapshotSession`、`session.info` 清空 `reasoning_effort`/`provider` 复位、`catalog.list` 跨页分页（含 cursor 环路保护）与 legacy `cwd` 过滤、`compact` 合并 `headline`/`token_line`/`note` 并校验 `refused_would_grow`、改写型斜杠命令透传 `notice`、过滤 `display_kind === 'hidden'` 历史/预览行以及避免 `history()` 重复覆盖 `snapshot.display_messages`。
+- 实机 Node v26.13.1 无头联调本地真实 Hermes Gateway 时捕获并修复 `mcp.servers.status` 误传不透明 `endpoint.profile_id` 导致 `profile_mismatch` 的真实契约缺陷（改为省略 `profile` 由认证连接自动绑定活动 profile）。
+- 全部验证通过：`bun run check`（`typecheck`、`build` 产出 164 KB 纯 Node ESM、283 tests / 1099 assertions 全绿）、`bun run verify:admission` 全绿，以及 Node v26.13.1 下 `dist/backend.js` 对接本机真实 Hermes Gateway 无头联调（`catalog.list(cwd)`/`(all)`/`preview`、15/15 capabilities、`models.list`、`commands.list`、`context.usage('full')`、`mcp.status`、`diagnostics.lines`、`dispose` + `closeHermesGateway` 干净退出）。

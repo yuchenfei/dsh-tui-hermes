@@ -9,6 +9,7 @@
  * opens sockets, or touches disk.
  */
 import type { AgentBackend, AgentSession, BackendDetection, BackendHost, OpenTarget } from './contracts/dsh-tui.js'
+import { createHermesSessionCatalog } from './catalog/catalog.js'
 import { detectHermes } from './detect.js'
 import { closeHermesGatewayPool } from './hermes/pool.js'
 import { createHermesSessionPrefs, hermesResumeCommand } from './prefs.js'
@@ -39,6 +40,7 @@ export const backend: AgentBackend = {
   open(target: OpenTarget, host: BackendHost): Promise<AgentSession> {
     return openHermesSession(target, host)
   },
+  catalog: createHermesSessionCatalog(),
   launch: {
     sessionPrefs(host: BackendHost) {
       return createHermesSessionPrefs(host)

@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import type { AgentEvent, AgentEventMeta, BackendHost } from '../../src/contracts/dsh-tui.js'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import type { AgentEvent, AgentEventMeta, BackendHost, ImageRef } from '../../src/contracts/dsh-tui.js'
 import { createHermesGatewayClient } from '../../src/hermes/ws-client.js'
 import { memoryHermesSessionPrefs } from '../../src/prefs.js'
 import { openHermesSession } from '../../src/session/session.js'
@@ -83,9 +85,19 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
     )
 
     try {
-      // Capability parity: Phase 2 exposes `permissions` (plus required empty `native: {}`)
-      expect(Object.keys(session.capabilities).filter(k => k !== 'native')).toEqual(['permissions'])
+      // Capability parity: runtime keys match the 15 declared manifest capabilities (plus empty `native: {}`)
+      const manifest = JSON.parse(
+        readFileSync(resolve(import.meta.dir, '../../dsh-plugin.json'), 'utf8'),
+      ) as { readonly contributes: { readonly 'x-dsh-tui': readonly { readonly spec: { readonly capabilities: readonly string[] } }[] } }
+      const declaredCapabilities = manifest.contributes['x-dsh-tui'][0]!.spec.capabilities
+      const runtimeCapabilities = Object.keys(session.capabilities).filter(k => k !== 'native')
+      expect([...runtimeCapabilities].sort()).toEqual([...declaredCapabilities].sort())
+      expect(runtimeCapabilities).toHaveLength(15)
       expect(session.capabilities.native).toEqual({})
+      // Hard invariant: never fake subagents.history or read-write MCP mutations
+      expect(session.capabilities.subagents?.history).toBeUndefined()
+      expect(session.capabilities.mcp?.reconnect).toBeUndefined()
+      expect(session.capabilities.mcp?.toggle).toBeUndefined()
       expect(session.ref).toEqual({ backendId: 'hermes', sessionId: 'stored-sess-1' })
       expect(session.cwd).toBe('/workspace/app')
       expect(prefs.lastSession()).toBe('stored-sess-1')
@@ -590,5 +602,349 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
 
     await session.dispose()
     await client.close()
+  })
+})
+
+describe('openHermesSession — Phase 3 capabilities & history integration', () => {
+  test('resumes session, replays session.history via transcript pager, and seeds live turn/seq counters', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const messages = Array.from({ length: 24 }, (_, idx) => [
+      { role: 'user', text: `User turn ${idx + 1}`, row_id: idx * 2 + 1, timestamp: 1_700_000_000 + idx * 10 },
+      { role: 'assistant', text: `Assistant reply ${idx + 1}`, row_id: idx * 2 + 2, timestamp: 1_700_000_005 + idx * 10 },
+    ]).flat()
+
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1',
+      stored_session_id: 'stored-resume-1',
+      subscription_id: 'sub-r1',
+      authority_epoch: gateway.authorityEpoch,
+      replay_epoch: gateway.replayEpoch,
+      last_sequence: 10,
+      revision: 3,
+      execution_generation: 2,
+      running: false,
+      message_count: messages.length,
+      info: {
+        cwd: '/workspace/app',
+        model: 'claude-sonnet-4',
+        provider: 'anthropic',
+        reasoning_effort: 'medium',
+        context_window: 200_000,
+      },
+    }))
+    gateway.onRpc('session.history', () => ({ count: messages.length, messages }))
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' },
+      makeHost(),
+      { lease },
+    )
+
+    try {
+      const initial = await session.history()
+      // Initial window holds the newest 20 turns (turns 5..24)
+      const initialUsers = initial.filter(e => e.type === 'user.message').map(e => e.text)
+      expect(initialUsers).toHaveLength(20)
+      expect(initialUsers[0]).toBe('User turn 5')
+      expect(initialUsers[19]).toBe('User turn 24')
+
+      // Synchronous transcript capability exposes full record + older slice
+      const fullRecord = session.capabilities.transcript!.record()
+      expect(fullRecord?.filter(e => e.type === 'user.message')).toHaveLength(24)
+      expect(session.capabilities.transcript!.hasOlder()).toBe(true)
+      const older = session.capabilities.transcript!.older()
+      expect(older.filter(e => e.type === 'user.message').map(e => e.text)).toEqual([
+        'User turn 1',
+        'User turn 2',
+        'User turn 3',
+        'User turn 4',
+      ])
+      expect(session.capabilities.transcript!.hasOlder()).toBe(false)
+
+      // Subsequent live turn must continue with turn > 24 and seq > max replayed seq
+      const liveEvents: AgentEvent[] = []
+      session.subscribe(batch => liveEvents.push(...batch))
+      gateway.pushEvent({ type: 'message.start', session_id: 'live-resume-1', seq: 11, payload: { turn_id: 'live-1' } })
+      gateway.pushEvent({ type: 'message.complete', session_id: 'live-resume-1', seq: 12, payload: { text: 'Live follow-up' } })
+      await waitFor(() => liveEvents.some(e => e.type === 'assistant.message'))
+
+      const liveTurnStart = liveEvents.find(e => e.type === 'turn.start')
+      expect(liveTurnStart?.type === 'turn.start' && liveTurnStart.turn).toBe(25)
+      const liveAssistant = liveEvents.find(e => e.type === 'assistant.message')
+      expect(liveAssistant?.type === 'assistant.message' && liveAssistant.seq).toBeGreaterThan(48)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('integrates clarify questions (canonical + ServerRequest), requires-action status, and dispose withdrawal', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway, { revision: 1 })
+    gateway.onRpc('clarify.respond', params => ({ status: 'resolved', prompt_id: params.prompt_id }))
+    gateway.onRpc('clarify.lock', params => ({
+      status: 'ok',
+      remaining: params.question_id === 'q1' ? ['q2'] : [],
+    }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    await waitFor(() => events.some(e => e.type === 'session.ready'))
+
+    try {
+      // 1. Canonical clarify.request -> requires-action -> respond -> idle
+      gateway.pushEvent({
+        type: 'clarify.request',
+        session_id: 'live-sess-1',
+        seq: 1,
+        payload: {
+          kind: 'clarify',
+          prompt_id: 'cl-1',
+          execution_generation: 1,
+          question: 'Pick languages',
+          choices: ['TS', 'Rust', 'Go'],
+          multi_select: true,
+        },
+      })
+      await waitFor(() => events.some(e => e.type === 'question.request' && e.request.requestId === 'cl-1'))
+      expect(session.status).toBe('requires-action')
+
+      session.capabilities.questions!.respond('cl-1', { answers: [{ selected: ['TS', 'Go'] }] })
+      await waitFor(() => events.some(e => e.type === 'question.settled' && e.requestId === 'cl-1'))
+      expect(session.status).toBe('idle')
+
+      const clarifyCall = gateway.rpcCalls.find(c => c.method === 'clarify.respond')
+      expect(clarifyCall?.params).toEqual({
+        session_id: 'live-sess-1',
+        execution_generation: 1,
+        prompt_id: 'cl-1',
+        answer: '["TS","Go"]',
+      })
+
+      // 2. Multi-question ServerRequest clarify -> clarify.lock sequence
+      void gateway.sendServerRequest('srq-q1', 'clarify', {
+        session_id: 'live-sess-1',
+        questions: [
+          { qid: 'q1', question: 'Env?', choices: ['dev', 'prod'] },
+          { qid: 'q2', question: 'Region?', choices: ['us', 'eu'] },
+        ],
+      })
+      await waitFor(() => events.some(e => e.type === 'question.request' && e.request.requestId === 'srq-q1'))
+      expect(session.status).toBe('requires-action')
+
+      session.capabilities.questions!.respond('srq-q1', {
+        answers: [{ selected: ['prod'] }, { selected: ['eu'] }],
+      })
+      await waitFor(() => events.some(e => e.type === 'question.settled' && e.requestId === 'srq-q1'))
+      const locks = gateway.rpcCalls.filter(c => c.method === 'clarify.lock').map(c => c.params)
+      expect(locks).toEqual([
+        { request_id: 'srq-q1', question_id: 'q1', answer: 'prod' },
+        { request_id: 'srq-q1', question_id: 'q2', answer: 'eu' },
+      ])
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('wires canonical mutate fence retry, slash dispatch, image upload, sideQuery, subagents, context, mcp, and diagnostics', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway, {
+      revision: 1,
+      messages: [
+        { role: 'user', text: 'initial question', row_id: 42, timestamp: 1_700_000_000 },
+      ],
+    })
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    let mutateAttempts = 0
+    gateway.onRpc('session.mutate', params => {
+      mutateAttempts += 1
+      if (params.operation === 'model' && params.expected_revision === 1) {
+        throw {
+          code: 4009,
+          message: 'revision conflict',
+          data: { reason: 'revision_conflict', revision: 4, execution_generation: 3 },
+        }
+      }
+      if (params.operation === 'model') {
+        return {
+          session_id: 'live-sess-1',
+          operation: 'model',
+          revision: 5,
+          execution_generation: 3,
+          model: (params.payload as { model: string }).model,
+          provider: 'openai',
+        }
+      }
+      if (params.operation === 'reasoning') {
+        return { session_id: 'live-sess-1', operation: 'reasoning', revision: 6, execution_generation: 3, effort: 'high' }
+      }
+      if (params.operation === 'rename') {
+        return { session_id: 'live-sess-1', operation: 'rename', revision: 7, title: (params.payload as { title: string }).title }
+      }
+      if (params.operation === 'compress') {
+        return {
+          session_id: 'live-sess-1',
+          operation: 'compress',
+          revision: 8,
+          execution_generation: 3,
+          before_tokens: 80_000,
+          after_tokens: 18_000,
+          summary: { headline: 'Compressed 40 messages' },
+        }
+      }
+      if (params.operation === 'branch') {
+        return {
+          session_id: 'live-sess-1',
+          operation: 'branch',
+          revision: 9,
+          execution_generation: 3,
+          branched_session_id: 'branch-child-1',
+        }
+      }
+      return { revision: 10 }
+    })
+
+    gateway.onRpc('commands.catalog', () => ({
+      pairs: [
+        ['/model', 'conflict with dsh-TUI'],
+        ['/memory', 'Inspect Hermes memory'],
+        ['/plan-review', 'Run plan review'],
+      ],
+    }))
+    gateway.onRpc('command.dispatch', params => {
+      if (params.name === 'memory') return { type: 'exec', output: 'Memory entries: 4' }
+      return { type: 'send', message: 'Expanded plan review prompt' }
+    })
+    gateway.onRpc('image.attach_bytes', params => ({
+      attached: true,
+      path: `/cache/${params.filename}`,
+      mime: 'image/png',
+      count: 1,
+    }))
+    gateway.onRpc('prompt.submit', () => ({ status: 'started', admission_id: 'adm-img', execution_generation: 4 }))
+    gateway.onRpc('prompt.btw', () => {
+      setTimeout(() => {
+        gateway.pushEvent({
+          type: 'btw.complete',
+          session_id: 'live-sess-1',
+          payload: { task_id: 'btw-1', question: 'quick?', text: 'Side answer!' },
+        })
+      }, 5)
+      return { task_id: 'btw-1' }
+    })
+    gateway.onRpc('subagent.interrupt', params => ({ found: true, subagent_id: params.subagent_id }))
+    gateway.onRpc('session.stats', () => ({ context_tokens: 12_000, context_length: 200_000 }))
+    gateway.onRpc('session.context_breakdown', () => ({
+      categories: [{ id: 'system', label: 'System', tokens: 3000 }],
+      context_files: [{ path: 'AGENTS.md', est_tokens: 900 }],
+    }))
+    gateway.onRpc('mcp.servers.status', () => ({
+      servers: [{ name: 'github', status: 'connected', tools: 8, needs_auth: false }],
+    }))
+
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    await waitFor(() => events.some(e => e.type === 'session.ready'))
+
+    try {
+      // Model switch retries once after revision_conflict and adopts fresh fences
+      const switchRes = await session.capabilities.models!.set({ model: 'gpt-5', provider: 'openai' })
+      expect(switchRes).toEqual({ kind: 'switched' })
+      expect(mutateAttempts).toBe(2)
+      expect(session.capabilities.models!.current()).toEqual({ model: 'gpt-5', provider: 'openai' })
+
+      // Effort, rename, compact, fork (with durable anchor row_id = 42)
+      await session.capabilities.effort!.set('high')
+      expect(session.capabilities.effort!.current()).toBe('high')
+      await session.capabilities.rename!.rename('Phase 3 Session')
+      await session.capabilities.compact!.run()
+      const forked = await session.capabilities.fork!.fork('hermes-row-42', 'Branch A')
+      expect(forked).toEqual({ backendId: 'hermes', sessionId: 'branch-child-1' })
+      const branchCall = gateway.rpcCalls.find(c => c.method === 'session.mutate' && c.params.operation === 'branch')
+      expect(branchCall?.params.payload).toEqual({ title: 'Branch A', through_message_id: 42 })
+
+      // Commands: conflict filtered, /memory emits command-output on followup (dsh-TUI default submit placement!),
+      // and /plan-review rewrites to prompt.submit
+      const cmds = await session.capabilities.commands!.list()
+      expect(cmds.map(c => c.name)).toEqual(['memory', 'plan-review'])
+
+      const execRes = await session.submit({ text: '/memory', clientMessageId: 'cmd-1' }, 'followup')
+      expect(execRes).toEqual({ accepted: true })
+      expect(events.some(e => e.type === 'user.message' && e.source === 'command-output' && e.displayLive === true && e.text === 'Memory entries: 4')).toBe(true)
+
+      const rewrittenRes = await session.submit({ text: '/plan-review', clientMessageId: 'cmd-2' }, 'followup')
+      expect(rewrittenRes).toEqual({ accepted: true })
+      const rewrittenSubmit = gateway.rpcCalls.find(c => c.method === 'prompt.submit' && c.params.input_id === 'cmd-2')
+      expect(rewrittenSubmit?.params.text).toBe('Expanded plan review prompt')
+
+      const diagLinesBeforeReset = session.capabilities.diagnostics!.lines()
+      expect(diagLinesBeforeReset.some(l => l.includes('canonical'))).toBe(true)
+      expect(diagLinesBeforeReset.some(l => l.includes('gpt-5'))).toBe(true)
+      expect(diagLinesBeforeReset.some(l => l.includes('high'))).toBe(true)
+
+      // Resetting reasoning_effort to null/empty via session.info clears currentEffort & emits effort.changed(null)
+      gateway.pushEvent({
+        type: 'session.info',
+        session_id: 'live-sess-1',
+        payload: { reasoning_effort: null },
+      })
+      await waitFor(() => events.some(e => e.type === 'effort.changed' && e.effort === null))
+      expect(session.capabilities.effort!.current()).toBeUndefined()
+
+      // Image upload + canonical attachments in prompt.submit
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+      const img: ImageRef = {
+        id: 'img-1',
+        width: 10,
+        height: 10,
+        name: 'shot.png',
+        mediaType: 'image/png',
+        read: async () => pngBytes,
+      }
+      const steerImg = await session.submit({ text: 'steer', images: [img], clientMessageId: 'img-steer' }, 'steer')
+      expect(steerImg).toMatchObject({ accepted: false, dropped: true })
+
+      const imgRes = await session.submit({ text: 'inspect', images: [img], clientMessageId: 'img-turn' }, 'turn')
+      expect(imgRes).toEqual({ accepted: true })
+      const imgSubmit = gateway.rpcCalls.find(c => c.method === 'prompt.submit' && c.params.input_id === 'img-turn')
+      expect(imgSubmit?.params.attachments).toEqual([{ path: '/cache/shot.png', mime: 'image/png' }])
+
+      // SideQuery
+      const sideRes = await session.capabilities.sideQuery!.ask('quick?')
+      expect(sideRes).toEqual({ answer: 'Side answer!' })
+
+      // Subagents event translation & interrupt
+      gateway.pushEvent({
+        type: 'subagent.start',
+        session_id: 'live-sess-1',
+        payload: { subagent_id: 'sub-1', goal: 'Explore docs', model: 'gpt-5', depth: 1 },
+      })
+      await waitFor(() => events.some(e => e.type === 'subagent.start' && e.agentId === 'sub-1'))
+      expect(await session.capabilities.subagents!.interrupt('sub-1')).toBe(true)
+
+      // Context, MCP, Diagnostics
+      const ctxFull = await session.capabilities.context!.usage('full')
+      expect(ctxFull.used).toBe(12_000)
+      expect(ctxFull.categories).toEqual([{ name: 'System', tokens: 3000, kind: 'used' }])
+      expect(ctxFull.files).toEqual([{ path: 'AGENTS.md', tokens: 900 }])
+
+      const mcpList = await session.capabilities.mcp!.status()
+      expect(mcpList).toEqual([{ name: 'github', status: 'connected', toolCount: 8 }])
+
+      const diagLines = session.capabilities.diagnostics!.lines()
+      expect(diagLines.some(l => l.includes('canonical'))).toBe(true)
+      expect(diagLines.some(l => l.includes('gpt-5'))).toBe(true)
+      expect(diagLines.some(l => l.includes('Reasoning effort · —'))).toBe(true)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
   })
 })

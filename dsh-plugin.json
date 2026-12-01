@@ -30,7 +30,21 @@
           "shortLabel": "Hermes",
           "product": "hermes",
           "capabilities": [
-            "permissions"
+            "permissions",
+            "questions",
+            "models",
+            "effort",
+            "compact",
+            "fork",
+            "subagents",
+            "transcript",
+            "mcp",
+            "sideQuery",
+            "rename",
+            "images",
+            "commands",
+            "context",
+            "diagnostics"
           ],
           "grants": [],
           "unloadExport": "closeHermesGateway",

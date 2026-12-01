@@ -34,6 +34,7 @@ import type {
 import { acquireHermesGateway, type AcquireGatewayOptions, type GatewayLease } from '../hermes/pool.js'
 import { createSessionReplayTracker } from '../hermes/replay.js'
 import {
+  extractMutationFence,
   isNotFoundError,
   isUndeliveredCorrectionRefusal,
   type ApprovalCancelledPayload,
@@ -43,21 +44,35 @@ import {
   type ApprovalSettledPayload,
   type CanonicalApprovalPrompt,
   type CanonicalApprovalRespondParams,
+  type CanonicalClarifyPrompt,
   type CanonicalPendingAdmission,
+  type ClarifyLockParams,
+  type ClarifyLockResult,
+  type ClarifyRespondParams,
+  type ClarifyRespondResult,
+  type ClarifyServerRequestParams,
+  type ClarifySettledPayload,
   type GatewayEventEnvelope,
   type LegacyApprovalRespondParams,
   type LiveSessionSnapshot,
+  type PromptAttachment,
   type PromptSubmitResult,
   type RequestCancelPayload,
   type ServerRequest,
+  type SessionHistoryResult,
   type SessionInterruptResult,
   type SessionLiveInfo,
+  type SessionMutateResult,
   type SessionSteerResult,
+  type TranscriptMessage,
 } from '../hermes/rpc-types.js'
 import type { HermesGatewayClient } from '../hermes/ws-client.js'
 import { createHermesSessionPrefs } from '../prefs.js'
+import { createHermesCapabilities } from './capabilities.js'
 import { createHermesEventTranslator } from './event-translator.js'
+import { createHermesTranscriptPager, translateHermesHistory } from './history-translator.js'
 import { createHermesPermissionBridge } from './permissions.js'
+import { createHermesQuestionBridge } from './questions.js'
 
 const HERMES_BACKEND_ID = 'hermes'
 const DETACH_TIMEOUT_MS = 3_000
@@ -248,15 +263,18 @@ export async function openHermesSession(
     ? snapshot.info.cwd
     : (target.kind === 'create' ? target.cwd : (target.cwd ?? host.cwd))
 
-  const model = typeof snapshot.info?.model === 'string' ? snapshot.info.model : ''
-  const provider = typeof snapshot.info?.provider === 'string' && snapshot.info.provider !== ''
+  let currentModel = typeof snapshot.info?.model === 'string' ? snapshot.info.model : ''
+  let currentProvider = typeof snapshot.info?.provider === 'string' && snapshot.info.provider !== ''
     ? snapshot.info.provider
     : undefined
-  const title = typeof snapshot.info?.title === 'string' && snapshot.info.title !== ''
+  let currentEffort = typeof snapshot.info?.reasoning_effort === 'string' && snapshot.info.reasoning_effort.trim() !== ''
+    ? snapshot.info.reasoning_effort.trim()
+    : undefined
+  let currentTitle = typeof snapshot.info?.title === 'string' && snapshot.info.title !== ''
     ? snapshot.info.title
     : undefined
   const rawContextWindow = snapshot.info?.context_window ?? snapshot.info?.context_max
-  const contextWindow = typeof rawContextWindow === 'number' && Number.isFinite(rawContextWindow) && rawContextWindow > 0
+  let currentContextWindow = typeof rawContextWindow === 'number' && Number.isFinite(rawContextWindow) && rawContextWindow > 0
     ? rawContextWindow
     : undefined
 
@@ -271,6 +289,9 @@ export async function openHermesSession(
   let subscriptionId: string | undefined = typeof snapshot.subscription_id === 'string' && snapshot.subscription_id !== ''
     ? snapshot.subscription_id
     : undefined
+  let revision: number = typeof snapshot.revision === 'number' && Number.isFinite(snapshot.revision)
+    ? snapshot.revision
+    : 0
   let executionGeneration: number | undefined = extractExecutionGeneration(snapshot)
   let baseRunning = snapshot.running === true || snapshot.info?.running === true
   let status: LiveSessionStatus = baseRunning ? 'running' : 'idle'
@@ -278,6 +299,9 @@ export async function openHermesSession(
   let disposePromise: Promise<void> | undefined
   let recoveryFlight: Promise<void> | null = null
   let flushingBacklog = false
+  let historyLoaded = false
+  let anchorToRowId: ReadonlyMap<string, number> = new Map()
+  let anchorToCount: ReadonlyMap<string, number> = new Map()
 
   const listeners = new Set<EventListener>()
   const backlog: Array<{ readonly events: readonly AgentEvent[]; readonly meta: AgentEventMeta }> = []
@@ -314,7 +338,7 @@ export async function openHermesSession(
 
   const syncDerivedStatus = (): void => {
     if (disposing || status === 'disposed') return
-    if (permissions.hasPending()) {
+    if (permissions.hasPending() || questions.hasPending()) {
       updateStatus('requires-action')
     } else if (baseRunning || translator.isTurnOpen()) {
       updateStatus('running')
@@ -323,15 +347,55 @@ export async function openHermesSession(
     }
   }
 
+  const syncLocalInfoFields = (info: SessionLiveInfo | null | undefined): void => {
+    if (info == null) return
+    if (typeof info.model === 'string' && info.model.trim() !== '') currentModel = info.model
+    if (typeof info.provider === 'string' && info.provider.trim() !== '') {
+      currentProvider = info.provider
+    } else if ('provider' in info && (info.provider === null || info.provider === '')) {
+      currentProvider = undefined
+    }
+    if (typeof info.reasoning_effort === 'string' && info.reasoning_effort.trim() !== '') {
+      currentEffort = info.reasoning_effort.trim()
+    } else if ('reasoning_effort' in info && (info.reasoning_effort === null || info.reasoning_effort === '')) {
+      currentEffort = undefined
+    }
+    if (typeof info.title === 'string' && info.title.trim() !== '') currentTitle = info.title
+    const cap = info.context_window ?? info.context_max
+    if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) currentContextWindow = cap
+  }
+
   const translator = createHermesEventTranslator({
     sessionId,
     locale: () => safeLocale(host),
     debug: message => safeDebug(host, `hermes-event: ${message}`),
     now,
-    ...(model !== '' ? { initialModel: model } : {}),
-    ...(title !== undefined ? { initialTitle: title } : {}),
-    ...(contextWindow !== undefined ? { initialContextWindow: contextWindow } : {}),
+    ...(currentModel !== '' ? { initialModel: currentModel } : {}),
+    ...(currentProvider !== undefined ? { initialProvider: currentProvider } : {}),
+    ...(currentEffort !== undefined ? { initialEffort: currentEffort } : {}),
+    ...(currentTitle !== undefined ? { initialTitle: currentTitle } : {}),
+    ...(currentContextWindow !== undefined ? { initialContextWindow: currentContextWindow } : {}),
   })
+
+  const transcriptPager = createHermesTranscriptPager([])
+
+  const applyTranslatedHistory = (messages: readonly TranscriptMessage[]): readonly AgentEvent[] => {
+    const translated = translateHermesHistory(messages, { sessionId, now })
+    anchorToRowId = translated.anchorToRowId
+    anchorToCount = translated.anchorToCount
+    translator.seedCounters(translated.maxSeq, translated.maxTurn)
+    transcriptPager.replace(translated.events)
+    return transcriptPager.initialSlice()
+  }
+
+  const initialSnapshotMessages = (
+    Array.isArray(snapshot.display_messages) && snapshot.display_messages.length > 0
+      ? snapshot.display_messages
+      : (Array.isArray(snapshot.messages) && snapshot.messages.length > 0 ? snapshot.messages : undefined)
+  ) as readonly TranscriptMessage[] | undefined
+  if (initialSnapshotMessages) {
+    applyTranslatedHistory(initialSnapshotMessages)
+  }
 
   const replayTracker = createSessionReplayTracker()
   replayTracker.syncFromSnapshot(snapshot)
@@ -354,12 +418,120 @@ export async function openHermesSession(
     getExecutionGeneration: () => executionGeneration,
   })
 
+  const questions = createHermesQuestionBridge({
+    sessionId,
+    storedSessionId,
+    debug: message => safeDebug(host, message),
+    emit: (events, wake) => {
+      emit(events, wake ?? 'sync')
+      syncDerivedStatus()
+    },
+    respondCanonical: (params: ClarifyRespondParams) =>
+      client.request<ClarifyRespondResult>('clarify.respond', params as unknown as Record<string, unknown>),
+    lockQuestion: (params: ClarifyLockParams) =>
+      client.request<ClarifyLockResult>('clarify.lock', params as unknown as Record<string, unknown>),
+    getExecutionGeneration: () => executionGeneration,
+  })
+
   const currentPendingItems = (): PendingItem[] =>
     [...trackedQueue.values()].map(item => ({
       id: item.id,
       text: item.text,
       placement: item.placement,
     }))
+
+  const adoptFences = (nextRevision: unknown, nextGeneration: unknown): void => {
+    if (typeof nextRevision === 'number' && Number.isFinite(nextRevision) && nextRevision > revision) {
+      revision = nextRevision
+    }
+    if (
+      typeof nextGeneration === 'number'
+      && Number.isFinite(nextGeneration)
+      && nextGeneration > (executionGeneration ?? -1)
+    ) {
+      executionGeneration = nextGeneration
+    }
+  }
+
+  const mutate = async (
+    operation: string,
+    payload: Record<string, unknown>,
+    opts: { readonly withGeneration?: boolean } = {},
+  ): Promise<SessionMutateResult> => {
+    const send = async (): Promise<SessionMutateResult> => {
+      const params: Record<string, unknown> = {
+        session_id: sessionId,
+        request_id: genId(),
+        expected_revision: revision,
+        operation,
+        payload,
+        ...(opts.withGeneration && executionGeneration !== undefined
+          ? { expected_generation: executionGeneration }
+          : {}),
+      }
+      const res = await client.request<SessionMutateResult>('session.mutate', params)
+      adoptFences(res?.revision, res?.execution_generation)
+      return res
+    }
+
+    try {
+      return await send()
+    } catch (error) {
+      const fence = extractMutationFence(error)
+      if (!fence || (fence.revision === undefined && fence.executionGeneration === undefined)) {
+        throw error
+      }
+      adoptFences(fence.revision, fence.executionGeneration)
+      return send()
+    }
+  }
+
+  const caps = createHermesCapabilities({
+    client,
+    sessionId,
+    storedSessionId,
+    cwd,
+    locale: () => safeLocale(host),
+    debug: message => safeDebug(host, message),
+    emit: (events, wake) => emit(events, wake ?? 'sync'),
+    now,
+    nextSeq: () => translator.nextSeq(),
+    isDisposed: () => disposing || status === 'disposed',
+    getModel: () => currentModel,
+    setModel: (nextModel, nextProvider) => {
+      currentModel = nextModel
+      if (nextProvider !== undefined) currentProvider = nextProvider
+      translator.syncLocalMetadata({
+        model: nextModel,
+        ...(nextProvider !== undefined ? { provider: nextProvider } : {}),
+      })
+    },
+    getProvider: () => currentProvider,
+    getEffort: () => currentEffort,
+    setEffort: nextEffort => {
+      currentEffort = nextEffort
+      translator.syncLocalMetadata({ effort: nextEffort ?? null })
+    },
+    getTitle: () => currentTitle,
+    setTitle: nextTitle => {
+      currentTitle = nextTitle
+      translator.syncLocalMetadata({ title: nextTitle })
+    },
+    getContextWindow: () => currentContextWindow,
+    getRevision: () => revision,
+    getExecutionGeneration: () => executionGeneration,
+    getAnchorRowId: anchor => anchorToRowId.get(anchor),
+    getAnchorCount: anchor => anchorToCount.get(anchor),
+    getCurrentPendingItems: currentPendingItems,
+    mutate,
+    getDiagnosticsInfo: () => ({
+      ...(client.endpoint?.profile_id !== undefined ? { profileId: client.endpoint.profile_id } : {}),
+      ...(client.endpoint?.instance_id !== undefined ? { instanceId: client.endpoint.instance_id } : {}),
+      ...(client.replayEpoch !== undefined ? { replayEpoch: client.replayEpoch } : {}),
+      ...(client.authorityEpoch !== undefined ? { authorityEpoch: client.authorityEpoch } : {}),
+      reconnectCount: client.reconnectCount,
+    }),
+  })
 
   const emitClaimedFollowups = (claimedEntries: readonly TrackedFollowup[]): void => {
     if (claimedEntries.length === 0) return
@@ -465,9 +637,66 @@ export async function openHermesSession(
       case 'approval.cancelled':
         permissions.handleApprovalCancelled(payload as unknown as ApprovalCancelledPayload)
         return
+      case 'clarify.request':
+        questions.handleCanonicalRequest(payload as unknown as CanonicalClarifyPrompt)
+        return
+      case 'clarify.settled':
+        questions.handleClarifySettled(payload as unknown as ClarifySettledPayload)
+        return
       case 'request.cancel':
         permissions.handleRequestCancel(payload as unknown as RequestCancelPayload)
+        questions.handleRequestCancel(payload as unknown as RequestCancelPayload)
         return
+      case 'btw.complete':
+        caps.handleBtwComplete(payload)
+        return
+      case 'skills.changed':
+        void caps.handleSkillsChanged()
+        return
+      case 'subagent.spawn_requested':
+      case 'subagent.start':
+      case 'subagent.progress':
+      case 'subagent.thinking':
+      case 'subagent.tool':
+      case 'subagent.complete':
+        caps.handleSubagentEvent(envelope.type, payload)
+        return
+      case 'session.updated': {
+        const receipt = payload as SessionMutateResult
+        adoptFences(receipt.revision, receipt.execution_generation)
+        if (typeof receipt.model === 'string' && receipt.model.trim() !== '' && receipt.model !== currentModel) {
+          currentModel = receipt.model
+          if (typeof receipt.provider === 'string' && receipt.provider.trim() !== '') {
+            currentProvider = receipt.provider
+          }
+          translator.syncLocalMetadata({
+            model: currentModel,
+            ...(currentProvider !== undefined ? { provider: currentProvider } : {}),
+          })
+          emit([{
+            type: 'model.changed',
+            model: currentModel,
+            ...(currentProvider !== undefined ? { provider: currentProvider } : {}),
+            source: 'settings',
+          }], 'sync')
+        }
+        if (receipt.effort !== undefined) {
+          const nextEffort = typeof receipt.effort === 'string' && receipt.effort.trim() !== ''
+            ? receipt.effort.trim()
+            : undefined
+          if (nextEffort !== currentEffort) {
+            currentEffort = nextEffort
+            translator.syncLocalMetadata({ effort: nextEffort ?? null })
+            emit([{ type: 'effort.changed', effort: nextEffort ?? null }], 'sync')
+          }
+        }
+        if (typeof receipt.title === 'string' && receipt.title.trim() !== '' && receipt.title !== currentTitle) {
+          currentTitle = receipt.title
+          translator.syncLocalMetadata({ title: currentTitle })
+          emit([{ type: 'session.title', title: currentTitle, source: 'user' }], 'sync')
+        }
+        return
+      }
       case 'session.info': {
         const info = payload as SessionLiveInfo
         if (typeof info.execution_generation === 'number' && Number.isFinite(info.execution_generation)) {
@@ -476,6 +705,7 @@ export async function openHermesSession(
         if (typeof info.running === 'boolean') {
           baseRunning = info.running
         }
+        syncLocalInfoFields(info)
         reconcileTrackedQueue(info.pending_submissions ?? info.pending)
         break
       }
@@ -494,12 +724,14 @@ export async function openHermesSession(
 
     const translated = translator.translate(envelope)
     if (translated.events.length > 0) {
-      // Reflect translator's session.status without letting it override requires-action while approvals are pending.
+      // Reflect translator's session.status without letting it override requires-action while prompts are pending.
       const filtered = translated.events.map(ev => {
         if (ev.type === 'session.status') {
           if (ev.status === 'running') baseRunning = true
           else if (ev.status === 'idle') baseRunning = false
-          const effective: LiveSessionStatus = permissions.hasPending() ? 'requires-action' : ev.status
+          const effective: LiveSessionStatus = (permissions.hasPending() || questions.hasPending())
+            ? 'requires-action'
+            : ev.status
           status = effective
           return effective === ev.status ? ev : { ...ev, status: effective }
         }
@@ -538,11 +770,15 @@ export async function openHermesSession(
       if (nextGen !== undefined) {
         executionGeneration = nextGen
       }
+      if (typeof fresh.revision === 'number' && Number.isFinite(fresh.revision)) {
+        revision = fresh.revision
+      }
       replayTracker.syncFromSnapshot(fresh, {
         ...(client.replayEpoch !== undefined ? { replayEpoch: client.replayEpoch } : {}),
         ...(client.authorityEpoch !== undefined ? { authorityEpoch: client.authorityEpoch } : {}),
       })
       baseRunning = fresh.running === true || fresh.info?.running === true
+      syncLocalInfoFields(fresh.info)
 
       const infoEvents = translator.syncInfo(fresh.info)
       if (infoEvents.length > 0) emit(infoEvents, 'sync')
@@ -553,13 +789,17 @@ export async function openHermesSession(
       }
 
       permissions.hydrateSnapshot(fresh)
+      questions.hydrateSnapshot(fresh)
       for (const openReq of fresh.open_requests ?? []) {
-        if (openReq.method === 'approval') {
+        if (openReq.method === 'approval' || openReq.method === 'clarify') {
           client.deliverSyntheticRequest(openReq, true)
         }
       }
       reconcileTrackedQueue(fresh.pending ?? fresh.info?.pending_submissions)
       await reconcileApprovals()
+      await caps.hydrateSubagents().catch(error => {
+        safeDebug(host, `hermes: subagent.list skipped: ${error instanceof Error ? error.message : String(error)}`)
+      })
       syncDerivedStatus()
     } catch (error) {
       if (disposing) return
@@ -597,7 +837,14 @@ export async function openHermesSession(
       for (const openReq of outcome.openRequests) {
         client.deliverSyntheticRequest(openReq, true)
       }
+      if (questions.hasPending()) {
+        await resnapshotSession('reconcile_questions')
+        return
+      }
       await reconcileApprovals()
+      await caps.hydrateSubagents().catch(error => {
+        safeDebug(host, `hermes: subagent.list skipped: ${error instanceof Error ? error.message : String(error)}`)
+      })
       syncDerivedStatus()
     })()
 
@@ -631,6 +878,9 @@ export async function openHermesSession(
     if (request.method === 'approval') {
       return permissions.handleServerRequest(request as ServerRequest<'approval', ApprovalRequestParams>)
     }
+    if (request.method === 'clarify') {
+      return questions.handleServerRequest(request as ServerRequest<'clarify', ClarifyServerRequestParams>)
+    }
     return false
   })
 
@@ -652,6 +902,8 @@ export async function openHermesSession(
         emit([{ type: 'pending.changed', items: [], dropped }], 'sync')
       }
       permissions.withdrawAll()
+      questions.withdrawAll()
+      caps.dispose()
       baseRunning = false
       syncDerivedStatus()
       const locale = safeLocale(host)
@@ -663,35 +915,49 @@ export async function openHermesSession(
     }
   })
 
-  // Emit initial session.ready and hydrate any parked approvals from snapshot.
+  // Emit initial session.ready and hydrate any parked prompts from snapshot.
   emit([{
     type: 'session.ready',
     sessionId: storedSessionId,
     cwd,
-    model,
-    ...(provider !== undefined ? { provider } : {}),
-    ...(title !== undefined ? { title } : {}),
-    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    model: currentModel,
+    ...(currentProvider !== undefined ? { provider: currentProvider } : {}),
+    ...(currentEffort !== undefined ? { effort: currentEffort } : {}),
+    ...(currentTitle !== undefined ? { title: currentTitle } : {}),
+    ...(currentContextWindow !== undefined ? { contextWindow: currentContextWindow } : {}),
   }], 'sync')
 
   permissions.hydrateSnapshot(snapshot)
+  questions.hydrateSnapshot(snapshot)
   for (const openReq of snapshot.open_requests ?? []) {
-    if (openReq.method === 'approval') {
+    if (openReq.method === 'approval' || openReq.method === 'clarify') {
       client.deliverSyntheticRequest(openReq, true)
     }
   }
   syncDerivedStatus()
+
+  if (target.kind === 'resume') {
+    void caps.hydrateSubagents().catch(error => {
+      safeDebug(host, `hermes: initial subagent.list skipped: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
 
   const buildInterruptParams = (): Record<string, unknown> => ({
     session_id: sessionId,
     ...(client.isCanonical && executionGeneration !== undefined ? { execution_generation: executionGeneration } : {}),
   })
 
-  const buildSubmitParams = (input: AgentInput, text: string, queued: boolean): Record<string, unknown> => ({
+  const buildSubmitParams = (
+    input: AgentInput,
+    text: string,
+    queued: boolean,
+    attachments?: readonly PromptAttachment[],
+  ): Record<string, unknown> => ({
     session_id: sessionId,
     text,
     ...(client.isCanonical ? { input_id: input.clientMessageId } : {}),
     ...(queued ? { queued: true } : {}),
+    ...(client.isCanonical && attachments && attachments.length > 0 ? { attachments } : {}),
   })
 
   const emitUserMessage = (input: AgentInput, text: string): void => {
@@ -704,11 +970,26 @@ export async function openHermesSession(
       source: 'user',
       text: input.text || text,
       blocks: input.blocks && input.blocks.length > 0 ? input.blocks : [{ type: 'text', text: input.text || text }],
+      ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
     }], 'sync')
   }
 
   const capabilities: SessionCapabilities = {
     permissions: permissions.capability,
+    questions: questions.capability,
+    models: caps.capability.models,
+    effort: caps.capability.effort,
+    compact: caps.capability.compact,
+    fork: caps.capability.fork,
+    subagents: caps.capability.subagents,
+    transcript: transcriptPager.capability,
+    mcp: caps.capability.mcp,
+    sideQuery: caps.capability.sideQuery,
+    rename: caps.capability.rename,
+    images: caps.capability.images,
+    commands: caps.capability.commands,
+    context: caps.capability.context,
+    diagnostics: caps.capability.diagnostics,
     native: {},
   }
 
@@ -720,9 +1001,36 @@ export async function openHermesSession(
     },
     capabilities,
 
-    history(): Promise<readonly AgentEvent[]> {
-      // Phase 2: durable transcript history replay is implemented in Phase 3.
-      return Promise.resolve([])
+    async history(): Promise<readonly AgentEvent[]> {
+      if (disposing || status === 'disposed') return []
+      if (historyLoaded) return transcriptPager.initialSlice()
+      historyLoaded = true
+
+      const hasInitialHistory = (
+        target.kind === 'resume'
+        || (typeof snapshot.message_count === 'number' && snapshot.message_count > 0)
+        || initialSnapshotMessages !== undefined
+      )
+      if (!hasInitialHistory) {
+        return []
+      }
+
+      if (Array.isArray(snapshot.display_messages) && snapshot.display_messages.length > 0) {
+        return transcriptPager.initialSlice()
+      }
+
+      try {
+        const res = await client.request<SessionHistoryResult>('session.history', { session_id: sessionId })
+        if (disposing) return []
+        const messages = Array.isArray(res?.messages) ? res.messages : []
+        if (messages.length > 0 || initialSnapshotMessages === undefined) {
+          return applyTranslatedHistory(messages)
+        }
+      } catch (error) {
+        safeDebug(host, `hermes: session.history fallback to snapshot: ${error instanceof Error ? error.message : String(error)}`)
+      }
+
+      return transcriptPager.initialSlice()
     },
 
     subscribe(listener: EventListener): () => void {
@@ -767,17 +1075,44 @@ export async function openHermesSession(
       }
 
       const text = extractInputText(input)
+      const hasImages = Array.isArray(input.images) && input.images.length > 0
+
+      if (placement === 'steer' && hasImages) {
+        return {
+          accepted: false,
+          dropped: true,
+          reason: 'Hermes steer does not support image attachments',
+        }
+      }
+
+      let effectiveText = text
+      if (!hasImages && placement !== 'steer') {
+        const slash = await caps.tryDispatchSlashCommand(input, text)
+        if (slash.handled) {
+          return slash.result
+        }
+        if (slash.rewrittenText !== undefined) {
+          effectiveText = slash.rewrittenText
+        }
+      }
+
+      const attachments = hasImages
+        ? await caps.uploadInputImages(input.images)
+        : undefined
 
       switch (placement) {
         case 'turn': {
-          const result = await client.request<PromptSubmitResult>('prompt.submit', buildSubmitParams(input, text, false))
+          const result = await client.request<PromptSubmitResult>(
+            'prompt.submit',
+            buildSubmitParams(input, effectiveText, false, attachments),
+          )
           if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
             executionGeneration = result.execution_generation
           }
           if (result?.status === 'rejected') {
             return { accepted: false, dropped: true, reason: 'Prompt was rejected by Hermes gateway' }
           }
-          emitUserMessage(input, text)
+          emitUserMessage(input, effectiveText)
           return { accepted: true }
         }
 
@@ -791,7 +1126,7 @@ export async function openHermesSession(
           }
           const steerParams: Record<string, unknown> = {
             session_id: sessionId,
-            text,
+            text: effectiveText,
             ...(client.isCanonical && executionGeneration !== undefined
               ? { execution_generation: executionGeneration }
               : {}),
@@ -822,12 +1157,15 @@ export async function openHermesSession(
               reason: 'Hermes rejected steer for the current turn',
             }
           }
-          emitUserMessage(input, text)
+          emitUserMessage(input, effectiveText)
           return { accepted: true }
         }
 
         case 'followup': {
-          const result = await client.request<PromptSubmitResult>('prompt.submit', buildSubmitParams(input, text, true))
+          const result = await client.request<PromptSubmitResult>(
+            'prompt.submit',
+            buildSubmitParams(input, effectiveText, true, attachments),
+          )
           if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
             executionGeneration = result.execution_generation
           }
@@ -836,12 +1174,12 @@ export async function openHermesSession(
           }
           // If the prior turn finished just before submit arrived, Hermes starts the turn immediately.
           if (result?.status === 'started' || result?.status === 'streaming') {
-            emitUserMessage(input, text)
+            emitUserMessage(input, effectiveText)
             return { accepted: true }
           }
           trackedQueue.set(input.clientMessageId, {
             id: input.clientMessageId,
-            text: input.text || text,
+            text: input.text || effectiveText,
             placement: 'followup',
             ...(typeof result?.admission_id === 'string' && result.admission_id !== ''
               ? { admissionId: result.admission_id }
@@ -857,14 +1195,17 @@ export async function openHermesSession(
           } catch (error) {
             safeDebug(host, `hermes: pre-submit interrupt skipped: ${error instanceof Error ? error.message : String(error)}`)
           }
-          const result = await client.request<PromptSubmitResult>('prompt.submit', buildSubmitParams(input, text, false))
+          const result = await client.request<PromptSubmitResult>(
+            'prompt.submit',
+            buildSubmitParams(input, effectiveText, false, attachments),
+          )
           if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
             executionGeneration = result.execution_generation
           }
           if (result?.status === 'rejected') {
             return { accepted: false, dropped: true, reason: 'Immediate prompt was rejected by Hermes gateway' }
           }
-          emitUserMessage(input, text)
+          emitUserMessage(input, effectiveText)
           return { accepted: true }
         }
       }
@@ -876,6 +1217,7 @@ export async function openHermesSession(
       }
       if (cause === 'switch' || cause === 'dispose') {
         permissions.withdrawAll()
+        questions.withdrawAll()
       }
       const trackedIds = [...trackedQueue.keys()]
       try {
@@ -901,6 +1243,8 @@ export async function openHermesSession(
         offReconnected()
         offDisconnected()
         permissions.withdrawAll()
+        questions.withdrawAll()
+        caps.dispose()
         trackedQueue.clear()
 
         // Canonical viewer detach (omit `end_reason` -> keeps live session open for other clients).

@@ -143,6 +143,30 @@ export function isNotFoundError(error: unknown): boolean {
   return /not[\s_-]?found/iu.test(error.message)
 }
 
+export interface MutationFenceHint {
+  readonly reason: 'revision_conflict' | 'stale_generation'
+  readonly revision?: number
+  readonly executionGeneration?: number
+}
+
+export function extractMutationFence(error: unknown): MutationFenceHint | undefined {
+  if (!(error instanceof JsonRpcGatewayError)) return undefined
+  if (error.data === null || typeof error.data !== 'object') return undefined
+  const data = error.data as {
+    readonly reason?: unknown
+    readonly revision?: unknown
+    readonly execution_generation?: unknown
+  }
+  if (data.reason !== 'revision_conflict' && data.reason !== 'stale_generation') return undefined
+  return {
+    reason: data.reason,
+    ...(typeof data.revision === 'number' && Number.isFinite(data.revision) ? { revision: data.revision } : {}),
+    ...(typeof data.execution_generation === 'number' && Number.isFinite(data.execution_generation)
+      ? { executionGeneration: data.execution_generation }
+      : {}),
+  }
+}
+
 // ── Secret / URL Redaction ─────────────────────────────────────────────────
 
 const USERINFO_FALLBACK_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^/?#@]*@/iu
@@ -215,10 +239,10 @@ export interface GatewayReadyPayload {
 // ── Session Lifecycle RPCs ─────────────────────────────────────────────────
 
 export interface SessionLiveInfo {
-  readonly model?: string
-  readonly provider?: string
-  readonly reasoning_effort?: string
-  readonly reasoning_effort_wire?: string
+  readonly model?: string | null
+  readonly provider?: string | null
+  readonly reasoning_effort?: string | null
+  readonly reasoning_effort_wire?: string | null
   readonly service_tier?: string
   readonly fast?: boolean
   readonly yolo?: boolean
@@ -262,6 +286,18 @@ export interface CanonicalApprovalPrompt {
   readonly allow_session?: boolean | null
   readonly smart_denied?: boolean | null
   readonly edit?: unknown
+  readonly question?: string | null
+  readonly multi_select?: boolean | null
+  readonly timeout_s?: number | null
+}
+
+export interface CanonicalClarifyPrompt {
+  readonly kind?: 'clarify'
+  readonly prompt_id: string
+  readonly execution_generation?: number
+  readonly question?: string | null
+  readonly choices?: readonly string[] | null
+  readonly multi_select?: boolean | null
   readonly timeout_s?: number | null
 }
 
@@ -346,11 +382,19 @@ export interface SessionEventsSinceResult {
 
 // ── Prompt / Steer / Interrupt RPCs ────────────────────────────────────────
 
+export interface PromptAttachment {
+  readonly path: string
+  readonly mime: string
+}
+
 export interface PromptSubmitParams {
   readonly session_id: string
   readonly text: string
   readonly input_id?: string
+  readonly submission_id?: string
   readonly queued?: boolean
+  readonly attachments?: readonly PromptAttachment[]
+  readonly clarify_batch?: boolean
 }
 
 export interface PromptSubmitResult {
@@ -606,4 +650,582 @@ export interface GatewayEventEnvelope {
   readonly execution_generation?: number
   readonly admission_id?: string
   readonly replayed?: boolean
+}
+
+// ── Phase 3: Catalog, Projects & History ───────────────────────────────────
+
+export interface ProjectFolderInfo {
+  readonly path: string
+  readonly label?: string | null
+  readonly is_primary?: boolean | null
+  readonly added_at?: number | null
+}
+
+export interface ProjectInfo {
+  readonly id: string
+  readonly slug: string
+  readonly name: string
+  readonly created_at: number
+  readonly description?: string | null
+  readonly icon?: string | null
+  readonly color?: string | null
+  readonly board_slug?: string | null
+  readonly primary_path?: string | null
+  readonly archived?: boolean | null
+  readonly folders?: readonly ProjectFolderInfo[] | null
+}
+
+export interface ProjectsForCwdResult {
+  readonly project?: ProjectInfo | null
+  readonly cwd: string
+  readonly branch?: string | null
+}
+
+export interface ProjectSessionRow {
+  readonly id: string
+  readonly title?: string | null
+  readonly preview?: string | null
+  readonly source?: string | null
+  readonly model?: string | null
+  readonly cwd?: string | null
+  readonly git_branch?: string | null
+  readonly git_repo_root?: string | null
+  readonly parent_session_id?: string | null
+  readonly _lineage_root_id?: string | null
+  readonly _reset_from?: string | null
+  readonly _branched_from?: string | null
+  readonly _lineage_ids?: readonly string[] | null
+  readonly profile?: string | null
+  readonly started_at?: number | null
+  readonly last_active?: number | null
+  readonly ended_at?: number | null
+  readonly message_count?: number | null
+  readonly tool_call_count?: number | null
+  readonly input_tokens?: number | null
+  readonly output_tokens?: number | null
+  readonly archived?: boolean | null
+  readonly is_active?: boolean | null
+}
+
+export interface ProjectTreeGroup {
+  readonly id: string
+  readonly label: string
+  readonly path?: string | null
+  readonly isMain?: boolean | null
+  readonly isKanban?: boolean | null
+  readonly isGit?: boolean | null
+  readonly sessions?: readonly ProjectSessionRow[] | null
+}
+
+export interface ProjectTreeRepo {
+  readonly id: string
+  readonly label: string
+  readonly path?: string | null
+  readonly groups?: readonly ProjectTreeGroup[] | null
+  readonly sessionCount?: number | null
+}
+
+export interface ProjectTreeNode {
+  readonly id: string
+  readonly label: string
+  readonly path?: string | null
+  readonly repos?: readonly ProjectTreeRepo[] | null
+  readonly previewSessions?: readonly ProjectSessionRow[] | null
+  readonly sessionIds?: readonly string[] | null
+  readonly sessionCount?: number | null
+  readonly lastActive?: number | null
+}
+
+export interface ProjectsProjectSessionsResult {
+  readonly project?: ProjectTreeNode | null
+}
+
+export interface LegacySessionListRow {
+  readonly id: string
+  readonly title?: string | null
+  readonly preview?: string | null
+  readonly started_at?: number | null
+  readonly message_count?: number | null
+  readonly source?: string | null
+  readonly resolved_id?: string | null
+  readonly live_message_count?: number | null
+  readonly _lineage_root_id?: string | null
+  readonly cwd?: string | null
+  readonly model?: string | null
+  readonly archived?: boolean | null
+}
+
+export interface CanonicalSessionListRow {
+  readonly session_id: string
+  readonly id: string
+  readonly title: string
+  readonly source?: string | null
+  readonly started_at?: number | null
+  readonly message_count: number
+  readonly running: boolean
+  readonly model?: string | null
+  readonly resolved_id?: string | null
+  readonly root_title?: string | null
+  readonly preview?: string | null
+  readonly last_reply?: string | null
+  readonly cwd?: string | null
+  readonly git_branch?: string | null
+  readonly workspace?: string | null
+  readonly last_active_at?: number | null
+  readonly pinned?: boolean | null
+  readonly archived?: boolean | null
+  readonly parent_session_id?: string | null
+  readonly _branched_from?: string | null
+}
+
+export interface SessionListResult {
+  readonly scope?: 'live' | 'stored'
+  readonly sessions: readonly (CanonicalSessionListRow | LegacySessionListRow)[]
+  readonly next_cursor?: string | null
+}
+
+export interface TranscriptToolLabel {
+  readonly kind: 'connector' | 'mcp' | 'tool' | string
+  readonly app?: string
+  readonly action?: string
+  readonly emoji?: string
+  readonly text?: string
+  readonly name?: string
+  readonly preview?: string
+}
+
+export interface TranscriptToolCall {
+  readonly id?: string
+  readonly type?: string
+  readonly name?: string
+  readonly arguments?: unknown
+  readonly function?: {
+    readonly name?: string
+    readonly arguments?: unknown
+  }
+}
+
+export interface TranscriptMessage {
+  readonly role: string
+  readonly text?: string | null
+  readonly content?: unknown
+  readonly reasoning?: string | null
+  readonly tool_call_id?: string | null
+  readonly tool_calls?: readonly TranscriptToolCall[] | null
+  readonly display_kind?: string | null
+  readonly name?: string | null
+  readonly context?: string | null
+  readonly timestamp?: number | null
+  readonly row_id?: number | null
+  readonly display_metadata?: Record<string, unknown> | null
+  readonly args?: Record<string, unknown> | null
+  readonly labels?: readonly TranscriptToolLabel[] | null
+  readonly is_error?: boolean | null
+  readonly error?: string | null
+  readonly row_kind?: 'message' | 'compaction' | string | null
+  readonly compacted_messages?: number | null
+  readonly truncated?: boolean | null
+  readonly [key: string]: unknown
+}
+
+export interface SessionHistoryResult {
+  readonly count?: number
+  readonly messages: readonly TranscriptMessage[]
+}
+
+export interface StoredTranscriptResult {
+  readonly session_id: string
+  readonly rows: readonly TranscriptMessage[]
+  readonly next_cursor?: string | null
+  readonly reset?: boolean
+  readonly subagent_id?: string | null
+  readonly available?: boolean | null
+  readonly running?: boolean | null
+  readonly child_session_id?: string | null
+}
+
+// ── Phase 3: Clarify / Questions ───────────────────────────────────────────
+
+export interface ClarifyRespondParams {
+  readonly session_id: string
+  readonly execution_generation: number
+  readonly prompt_id: string
+  readonly answer: string
+}
+
+export interface ClarifyRespondResult {
+  readonly status?: 'resolved' | 'already_resolved' | string
+  readonly prompt_id?: string
+}
+
+export interface ClarifySettledPayload {
+  readonly prompt_id: string
+  readonly execution_generation?: number
+}
+
+export interface ClarifyQuestionSpec {
+  readonly qid: string
+  readonly question: string
+  readonly choices?: readonly string[] | null
+  readonly multi_select?: boolean | null
+}
+
+export interface ClarifyServerRequestParams extends ServerRequestParams {
+  readonly session_id?: string
+  readonly questions: readonly ClarifyQuestionSpec[]
+  readonly answers?: Readonly<Record<string, string | null>> | null
+}
+
+export interface ClarifyLockParams {
+  readonly request_id: string
+  readonly question_id: string
+  readonly answer?: unknown
+  readonly profile?: string
+}
+
+export interface ClarifyLockResult {
+  readonly status?: 'ok' | 'expired' | string
+  readonly remaining?: readonly string[] | null
+}
+
+// ── Phase 3: Canonical Mutations & Session Ops ─────────────────────────────
+
+export interface SessionMutateParams {
+  readonly session_id: string
+  readonly request_id: string
+  readonly expected_revision: number
+  readonly operation: string
+  readonly payload: Record<string, unknown>
+  readonly expected_generation?: number
+}
+
+export interface CompressionSummary {
+  readonly noop?: boolean | null
+  readonly aborted?: boolean | null
+  readonly refused_would_grow?: boolean | null
+  readonly fallback_used?: boolean | null
+  readonly headline?: string | null
+  readonly token_line?: string | null
+  readonly note?: string | null
+  readonly before_tokens?: number | null
+  readonly after_tokens?: number | null
+}
+
+export interface SessionMutateResult {
+  readonly session_id?: string
+  readonly operation?: string
+  readonly revision?: number | null
+  readonly execution_generation?: number | null
+  readonly status?: string | null
+  readonly title?: string | null
+  readonly archived?: boolean | null
+  readonly model?: string | null
+  readonly provider?: string | null
+  readonly effort?: string | null
+  readonly confirm_required?: boolean | null
+  readonly confirm?: string | null
+  readonly confirm_message?: string | null
+  readonly target_model?: string | null
+  readonly target_provider?: string | null
+  readonly target_session_id?: string | null
+  readonly previous_target_session_id?: string | null
+  readonly branched_session_id?: string | null
+  readonly copied_messages?: number | null
+  readonly message_count?: number | null
+  readonly summary?: CompressionSummary | null
+  readonly before_tokens?: number | null
+  readonly after_tokens?: number | null
+  readonly lines?: readonly string[] | null
+}
+
+export interface SessionCompressResult {
+  readonly status?: 'compressed' | 'aborted' | 'pending' | string | null
+  readonly removed?: number | null
+  readonly before_messages?: number | null
+  readonly after_messages?: number | null
+  readonly before_tokens?: number | null
+  readonly after_tokens?: number | null
+  readonly summary?: CompressionSummary | null
+  readonly compressed?: boolean | null
+  readonly message?: string | null
+}
+
+export interface SessionBranchResult {
+  readonly session_id: string
+  readonly stored_session_id?: string | null
+  readonly title?: string | null
+  readonly parent?: string | null
+  readonly message_count?: number | null
+}
+
+export interface SessionTitleResult {
+  readonly title?: string | null
+  readonly session_key?: string | null
+  readonly pending?: boolean | null
+}
+
+export interface SessionArchiveResult {
+  readonly archived?: boolean
+  readonly session_key?: string
+}
+
+export interface PromptBtwResult {
+  readonly task_id: string
+}
+
+export interface BtwCompletePayload {
+  readonly task_id: string
+  readonly question?: string
+  readonly text: string
+}
+
+// ── Phase 3: Models, Effort & Commands ─────────────────────────────────────
+
+export interface ModelPricing {
+  readonly input?: string | null
+  readonly output?: string | null
+  readonly free?: boolean | null
+  readonly cache?: string | null
+}
+
+export interface ModelCapabilities {
+  readonly fast?: boolean | null
+  readonly reasoning?: boolean | null
+  readonly ultrafast?: boolean | null
+  readonly daybreak?: boolean | null
+  readonly can_disable_reasoning?: boolean | null
+}
+
+export interface ModelOptionProvider {
+  readonly slug: string
+  readonly name: string
+  readonly models?: readonly string[] | null
+  readonly is_current?: boolean | null
+  readonly authenticated?: boolean | null
+  readonly featured_models?: readonly string[] | null
+  readonly unavailable_models?: readonly string[] | null
+  readonly pricing?: Readonly<Record<string, ModelPricing>> | null
+  readonly capabilities?: Readonly<Record<string, ModelCapabilities>> | null
+}
+
+export interface ModelOptionsResult {
+  readonly providers: readonly ModelOptionProvider[]
+  readonly model?: string | null
+  readonly provider?: string | null
+}
+
+export interface ConfigGetResult {
+  readonly key?: string
+  readonly value?: unknown
+  readonly display?: string | null
+}
+
+export interface ConfigSetResult {
+  readonly key?: string
+  readonly value?: unknown
+  readonly warning?: string | null
+  readonly confirm_required?: boolean | null
+  readonly confirm_message?: string | null
+  readonly scope?: string | null
+  readonly deferred?: boolean | null
+  readonly info?: SessionLiveInfo | null
+}
+
+export interface CommandMetadata {
+  readonly argument_mode?: 'options' | 'text' | 'mixed' | null
+  readonly desktop?: string | null
+  readonly desktop_subcommands?: readonly string[] | null
+}
+
+export interface CommandCategory {
+  readonly name: string
+  readonly pairs?: readonly (readonly string[])[] | null
+}
+
+export interface CommandsCatalogResult {
+  readonly pairs?: readonly (readonly string[])[] | null
+  readonly sub?: Readonly<Record<string, readonly string[]>> | null
+  readonly canon?: Readonly<Record<string, string>> | null
+  readonly commands?: Readonly<Record<string, CommandMetadata>> | null
+  readonly categories?: readonly CommandCategory[] | null
+  readonly plugin_commands?: Readonly<Record<string, string>> | null
+  readonly skill_count?: number | null
+}
+
+export interface CommandDispatchResult {
+  readonly type: 'exec' | 'alias' | 'plugin' | 'send' | 'skill' | 'prefill' | string
+  readonly output?: string | null
+  readonly target?: string | null
+  readonly message?: string | null
+  readonly notice?: string | null
+  readonly display?: string | null
+  readonly name?: string | null
+  readonly status?: string | null
+}
+
+export interface SlashExecResult {
+  readonly output?: string | null
+  readonly warning?: string | null
+  readonly type?: string | null
+  readonly target?: string | null
+  readonly message?: string | null
+  readonly notice?: string | null
+  readonly display?: string | null
+  readonly name?: string | null
+  readonly status?: string | null
+}
+
+// ── Phase 3: Subagents, Context, MCP & Images ──────────────────────────────
+
+export type SubagentStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'error'
+  | 'timeout'
+  | 'interrupted'
+  | string
+
+export interface SubagentSnapshot {
+  readonly subagent_id: string
+  readonly parent_id?: string | null
+  readonly goal?: string | null
+  readonly delegation_id?: string | null
+  readonly model?: string | null
+  readonly last_tool?: string | null
+  readonly child_session_id?: string | null
+  readonly depth?: number | null
+  readonly tool_count?: number | null
+  readonly started_at?: number | null
+  readonly status?: SubagentStatus | null
+  readonly accepting_steer?: boolean | null
+}
+
+export interface SubagentListResult {
+  readonly subagents?: readonly SubagentSnapshot[] | null
+  readonly delegations?: readonly Record<string, unknown>[] | null
+}
+
+export interface SubagentInterruptResult {
+  readonly found: boolean
+  readonly subagent_id: string
+}
+
+export interface SubagentTailResult {
+  readonly subagent_id: string
+  readonly available?: boolean | null
+  readonly text?: string | null
+  readonly truncated?: boolean | null
+}
+
+export interface SubagentEventPayload {
+  readonly goal?: string | null
+  readonly task_count?: number | null
+  readonly task_index?: number | null
+  readonly subagent_id?: string | null
+  readonly parent_id?: string | null
+  readonly child_session_id?: string | null
+  readonly delegation_id?: string | null
+  readonly model?: string | null
+  readonly tool_name?: string | null
+  readonly text?: string | null
+  readonly summary?: string | null
+  readonly tool_preview?: string | null
+  readonly depth?: number | null
+  readonly tool_count?: number | null
+  readonly input_tokens?: number | null
+  readonly output_tokens?: number | null
+  readonly reasoning_tokens?: number | null
+  readonly api_calls?: number | null
+  readonly status?: SubagentStatus | null
+  readonly duration_seconds?: number | null
+}
+
+export interface SessionStatsResult {
+  readonly input_tokens?: number | null
+  readonly output_tokens?: number | null
+  readonly cache_read_tokens?: number | null
+  readonly cache_write_tokens?: number | null
+  readonly prompt_tokens?: number | null
+  readonly completion_tokens?: number | null
+  readonly total_tokens?: number | null
+  readonly reasoning_tokens?: number | null
+  readonly api_calls?: number | null
+  readonly last_prompt_tokens?: number | null
+  readonly context_tokens?: number | null
+  readonly context_length?: number | null
+  readonly config_context_length?: number | null
+  readonly context_used?: number | null
+  readonly context_max?: number | null
+  readonly context_window?: number | null
+  readonly model?: string | null
+  readonly provider?: string | null
+  readonly compression_count?: number | null
+  readonly active_subagents?: number | null
+}
+
+export interface ContextBreakdownCategory {
+  readonly id: string
+  readonly label: string
+  readonly color?: string | null
+  readonly tokens: number
+}
+
+export interface ContextFileSource {
+  readonly label?: string | null
+  readonly path: string
+  readonly chars?: number | null
+  readonly est_tokens: number
+  readonly loaded?: boolean | null
+  readonly status?: string | null
+}
+
+export interface SessionContextBreakdownResult {
+  readonly categories?: readonly ContextBreakdownCategory[] | null
+  readonly context_max?: number | null
+  readonly context_percent?: number | null
+  readonly context_used?: number | null
+  readonly estimated_total?: number | null
+  readonly context_estimated?: boolean | null
+  readonly context_source?: string | null
+  readonly model?: string | null
+  readonly context_files?: readonly ContextFileSource[] | null
+}
+
+export interface McpServerRuntimeRow {
+  readonly name: string
+  readonly transport?: string | null
+  readonly tools?: number | null
+  readonly connected?: boolean | null
+  readonly disabled?: boolean | null
+  readonly status: 'connected' | 'disabled' | 'connecting' | 'failed' | 'lazy' | 'configured' | string
+  readonly source?: 'config' | 'plugin' | string | null
+  readonly plugin?: string | null
+  readonly needs_auth?: boolean | null
+}
+
+export interface McpServersStatusResult {
+  readonly servers?: readonly McpServerRuntimeRow[] | null
+  readonly checked_at?: number | null
+}
+
+export interface ImageAttachBytesParams {
+  readonly session_id: string
+  readonly content_base64: string
+  readonly filename?: string
+  readonly ext?: string
+}
+
+export interface ImageAttachBytesResult {
+  readonly attached: boolean
+  readonly path: string
+  readonly mime?: string | null
+  readonly count?: number | null
+  readonly remainder?: string | null
+  readonly text?: string | null
+  readonly bytes?: number | null
+  readonly name?: string | null
+  readonly width?: number | null
+  readonly height?: number | null
 }

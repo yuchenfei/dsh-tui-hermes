@@ -14,6 +14,8 @@ export interface EventTranslatorOptions {
   readonly debug?: (message: string) => void
   readonly now?: () => number
   readonly initialModel?: string
+  readonly initialProvider?: string
+  readonly initialEffort?: string
   readonly initialTitle?: string
   readonly initialContextWindow?: number
 }
@@ -27,6 +29,13 @@ export interface HermesEventTranslator {
   translate(envelope: GatewayEventEnvelope): TranslatedBatch
   forceCloseTurn(reason: TurnEndReason): readonly AgentEvent[]
   nextSeq(): number
+  seedCounters(minSeq: number, minTurn: number): void
+  syncLocalMetadata(patch: {
+    readonly model?: string
+    readonly provider?: string
+    readonly effort?: string | null
+    readonly title?: string
+  }): void
   isTurnOpen(): boolean
   currentTurn(): number
   syncInfo(info: SessionLiveInfo | null | undefined): readonly AgentEvent[]
@@ -126,10 +135,28 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
   let model = options.initialModel
   let title = options.initialTitle
   let contextWindow = options.initialContextWindow
-  let provider: string | undefined
+  let provider = options.initialProvider
+  let effort = options.initialEffort
   let lastStatus: SessionStatus | undefined
 
   const nextSeq = () => ++seq
+
+  function seedCounters(minSeq: number, minTurn: number): void {
+    if (Number.isFinite(minSeq) && minSeq > seq) seq = Math.trunc(minSeq)
+    if (Number.isFinite(minTurn) && minTurn > turn) turn = Math.trunc(minTurn)
+  }
+
+  function syncLocalMetadata(patch: {
+    readonly model?: string
+    readonly provider?: string
+    readonly effort?: string | null
+    readonly title?: string
+  }): void {
+    if (patch.model !== undefined) model = patch.model
+    if (patch.provider !== undefined) provider = patch.provider
+    if (patch.effort !== undefined) effort = patch.effort ?? undefined
+    if (patch.title !== undefined) title = patch.title
+  }
 
   function setStatus(events: AgentEvent[], status: SessionStatus): void {
     if (lastStatus === status) return
@@ -251,6 +278,18 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
     if (positiveFinite(capacity) && capacity !== contextWindow) {
       contextWindow = capacity
       events.push({ type: 'context.capacity', contextWindow })
+    }
+    if (typeof info.reasoning_effort === 'string' && info.reasoning_effort.trim() !== '') {
+      const nextEffort = info.reasoning_effort.trim()
+      if (nextEffort !== effort) {
+        effort = nextEffort
+        events.push({ type: 'effort.changed', effort: nextEffort })
+      }
+    } else if ('reasoning_effort' in info && (info.reasoning_effort === null || info.reasoning_effort === '')) {
+      if (effort !== undefined) {
+        effort = undefined
+        events.push({ type: 'effort.changed', effort: null })
+      }
     }
     if (typeof info.running === 'boolean' && (info.running || step === 0)) {
       setStatus(events, info.running ? 'running' : 'idle')
@@ -419,7 +458,8 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
   }
 
   return {
-    translate, forceCloseTurn, nextSeq, isTurnOpen: () => step !== 0, currentTurn: () => turn, resetStreaming,
+    translate, forceCloseTurn, nextSeq, seedCounters, syncLocalMetadata,
+    isTurnOpen: () => step !== 0, currentTurn: () => turn, resetStreaming,
     syncInfo,
   }
 }
