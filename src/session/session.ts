@@ -367,6 +367,7 @@ export async function openHermesSession(
 
   const translator = createHermesEventTranslator({
     sessionId,
+    cwd,
     locale: () => safeLocale(host),
     debug: message => safeDebug(host, `hermes-event: ${message}`),
     now,
@@ -380,7 +381,7 @@ export async function openHermesSession(
   const transcriptPager = createHermesTranscriptPager([])
 
   const applyTranslatedHistory = (messages: readonly TranscriptMessage[]): readonly AgentEvent[] => {
-    const translated = translateHermesHistory(messages, { sessionId, now })
+    const translated = translateHermesHistory(messages, { sessionId, cwd, now })
     anchorToRowId = translated.anchorToRowId
     anchorToCount = translated.anchorToCount
     translator.seedCounters(translated.maxSeq, translated.maxTurn)

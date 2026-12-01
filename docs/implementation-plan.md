@@ -52,6 +52,7 @@ dsh-tui-hermes/
 │   │   ├── session.ts            # AgentSession 实现：生命周期、submit 4 种 placement、cancel receipt、dispose
 │   │   ├── event-translator.ts   # Hermes 通知事件 → dsh-TUI AgentEvent[] + AgentEventMeta (sync/frame/none)
 │   │   ├── history-translator.ts # Hermes `session.history` / `session.resume` 快照 → AgentEvent[] 回放与分页
+│   │   ├── tool-presentation.ts  # Hermes 工具入参/JSON 结果 → dsh-TUI ToolCallPresentation / ToolResultPresentation 结构化卡片
 │   │   ├── permissions.ts        # `approval` ServerRequest 映射、pending 队列与 `approval.cancelled` 撤回同步
 │   │   ├── questions.ts          # `clarify` ServerRequest 映射、单题/多题 `clarify.lock` 与 cancel 处理
 │   │   └── capabilities.ts       # 组装 SessionCapabilities（models/effort/commands/compact/fork/rename/sideQuery/subagents/context/mcp/images/diagnostics/transcript）
@@ -63,7 +64,7 @@ dsh-tui-hermes/
 └── tests/
     ├── helpers/mock-gateway.ts   # 内存 Mock WebSocket Gateway（模拟 ticket 握手、事件流、重连补洞、审批竞态）
     ├── hermes/                   # attach 解析、ws-client 重连、replay 截断重快照单测
-    ├── session/                  # event-translator、history-translator、submit/cancel、permissions、questions、capabilities 单测
+    ├── session/                  # event-translator、history-translator、tool-presentation、submit/cancel、permissions、questions、capabilities 单测
     ├── catalog/                  # SessionCatalog cwd 过滤、archive、prefs(host.dataDir 缺失降级) 单测
     └── e2e/                      # 真实 Hermes Gateway 联调脚本（可控跳过，不污染离线 CI）
 ```

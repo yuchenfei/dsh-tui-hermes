@@ -7,9 +7,11 @@ import type {
   NoticePayload, SessionLiveInfo, SessionTitlePayload, SessionUsagePayload, StatusUpdatePayload,
   StreamDeltaPayload, ToolCompletePayload, ToolProgressPayload, ToolStartPayload,
 } from '../hermes/rpc-types.js'
+import { presentHermesToolCall, presentHermesToolResult } from './tool-presentation.js'
 
 export interface EventTranslatorOptions {
   readonly sessionId: string
+  readonly cwd?: string
   readonly locale?: () => BackendLocale
   readonly debug?: (message: string) => void
   readonly now?: () => number
@@ -130,7 +132,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
   let toolBatchFinished = false
   let settledAssistantInTurn = false
   let attempt: Attempt | undefined
-  const openTools = new Map<string, { callId: string; name: string; startedAt: number }>()
+  const openTools = new Map<string, { callId: string; name: string; args: unknown; startedAt: number }>()
   const deltaDedup = new Map<string, number>()
   let model = options.initialModel
   let title = options.initialTitle
@@ -339,9 +341,17 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         ensureTurn(events, time)
         advanceStep(events)
         const { tool_id: callId, name } = tool
+        const rawArgs = tool.args ?? tool.args_text
         const argsJson = typeof tool.args_text === 'string' ? tool.args_text : JSON.stringify(tool.args ?? {})
-        openTools.set(callId, { callId, name, startedAt: time })
-        events.push({ type: 'tool.call', seq: nextSeq(), anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time })
+        const presentation = presentHermesToolCall(name, rawArgs, {
+          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+          context: tool.context,
+        })
+        openTools.set(callId, { callId, name, args: rawArgs, startedAt: time })
+        events.push({
+          type: 'tool.call', seq: nextSeq(), anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time,
+          ...(presentation === undefined ? {} : { presentation }),
+        })
         return batch('sync')
       }
       case 'tool.progress': {
@@ -359,17 +369,27 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         const tool = payload as ToolCompletePayload
         const time = now()
         const callId = tool.tool_id
+        const open = openTools.get(callId)
         openTools.delete(callId)
-        const result = tool.result
-        const text = typeof tool.result_text === 'string' ? tool.result_text
-          : typeof tool.summary === 'string' ? tool.summary
-            : typeof result === 'string' ? result : result == null ? '' : JSON.stringify(result) ?? ''
-        const isError = tool.is_error === true || (typeof tool.error === 'string' && tool.error.length > 0)
+        const presented = presentHermesToolResult(
+          tool.name ?? open?.name ?? '',
+          tool.args ?? open?.args,
+          tool.result,
+          {
+            ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+            isError: tool.is_error === true,
+            error: tool.error,
+            summary: tool.summary,
+            resultText: tool.result_text,
+            inlineDiff: tool.inline_diff,
+          },
+        )
         ensureTurn(events, time)
         events.push({
-          type: 'tool.result', seq: nextSeq(), turn, step, callId, isError, time,
-          content: text ? [{ type: 'text', text }] : [], text,
-          ...(isError ? { errorText: tool.error ?? (text || 'Tool execution failed') } : {}),
+          type: 'tool.result', seq: nextSeq(), turn, step, callId, isError: presented.isError, time,
+          content: presented.text ? [{ type: 'text', text: presented.text }] : [], text: presented.text,
+          ...(presented.isError && presented.errorText !== undefined ? { errorText: presented.errorText } : {}),
+          ...(presented.presentation === undefined ? {} : { presentation: presented.presentation }),
         })
         if (openTools.size === 0) {
           if (attempt !== undefined) {

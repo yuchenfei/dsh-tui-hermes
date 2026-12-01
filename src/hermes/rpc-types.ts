@@ -555,6 +555,7 @@ export interface ToolCompletePayload {
   readonly result?: unknown
   readonly summary?: string | null
   readonly result_text?: string | null
+  readonly inline_diff?: string | null
   readonly is_error?: boolean | null
   readonly error?: string | null
 }

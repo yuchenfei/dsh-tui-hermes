@@ -1,5 +1,6 @@
 import type { AgentEvent, AssistantBlock, SessionCapabilities } from '../contracts/dsh-tui.js'
 import type { TranscriptMessage } from '../hermes/rpc-types.js'
+import { presentHermesToolCall, presentHermesToolResult } from './tool-presentation.js'
 
 export interface HistoryTranslationResult {
   readonly events: readonly AgentEvent[]
@@ -23,13 +24,13 @@ function messageText({ text, content }: Pick<TranscriptMessage, 'text' | 'conten
 
 export function translateHermesHistory(
   messages: readonly TranscriptMessage[],
-  options?: { readonly sessionId?: string; readonly now?: () => number },
+  options?: { readonly sessionId?: string; readonly cwd?: string; readonly now?: () => number },
 ): HistoryTranslationResult {
   const now = options?.now ?? Date.now
   const events: AgentEvent[] = []
   const anchorToRowId = new Map<string, number>()
   const anchorToCount = new Map<string, number>()
-  const toolCalls = new Set<string>()
+  const toolCalls = new Map<string, { readonly name: string; readonly args: unknown }>()
   let seq = 0
   let turn = 0
   let step = 0
@@ -61,10 +62,17 @@ export function translateHermesHistory(
     events.push({ type: 'step.start', turn, step })
   }
 
-  function emitToolCall(callId: string, name: string, args: unknown, time: number): void {
-    toolCalls.add(callId)
+  function emitToolCall(callId: string, name: string, args: unknown, time: number, context?: string | null): void {
+    toolCalls.set(callId, { name, args })
     const argsJson = typeof args === 'string' ? args : JSON.stringify(args ?? {}) ?? '{}'
-    events.push({ type: 'tool.call', seq: ++seq, anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time })
+    const presentation = presentHermesToolCall(name, args, {
+      ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+      context,
+    })
+    events.push({
+      type: 'tool.call', seq: ++seq, anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time,
+      ...(presentation === undefined ? {} : { presentation }),
+    })
   }
 
   messages.forEach((message, index) => {
@@ -103,13 +111,30 @@ export function translateHermesHistory(
       if (!turnOpen) startTurn(time)
       if (step === 0) startStep()
       const callId = message.tool_call_id || `hermes-tool-${rowId ?? index}`
+      const fallbackName = message.name || message.labels?.[0]?.name || 'tool'
       if (!toolCalls.has(callId)) {
-        emitToolCall(callId, message.name || message.labels?.[0]?.name || 'tool', message.args, time)
+        emitToolCall(callId, fallbackName, message.args, time, message.context)
       }
-      const isError = Boolean(message.is_error || message.error)
+      const recorded = toolCalls.get(callId)
+      const inlineDiff = typeof message.display_metadata?.inline_diff === 'string'
+        ? message.display_metadata.inline_diff
+        : undefined
+      const presented = presentHermesToolResult(
+        recorded?.name ?? fallbackName,
+        recorded?.args ?? message.args,
+        text,
+        {
+          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+          isError: message.is_error === true,
+          error: message.error,
+          inlineDiff,
+        },
+      )
       events.push({
-        type: 'tool.result', seq: ++seq, turn, step, callId, isError, time, text, content: [{ type: 'text', text }],
-        ...(isError ? { errorText: message.error || text || 'Tool execution failed' } : {}),
+        type: 'tool.result', seq: ++seq, turn, step, callId, isError: presented.isError, time,
+        text: presented.text, content: [{ type: 'text', text: presented.text }],
+        ...(presented.isError && presented.errorText !== undefined ? { errorText: presented.errorText } : {}),
+        ...(presented.presentation === undefined ? {} : { presentation: presented.presentation }),
       })
     } else if (role === 'user') {
       closeTurn()
