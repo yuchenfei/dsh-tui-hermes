@@ -474,6 +474,7 @@ export interface HermesUsage {
   readonly cache_read_tokens?: number | null
   readonly cache_write_tokens?: number | null
   readonly cache_creation_tokens?: number | null
+  readonly cache_hit_pct?: number | null
   readonly context_window?: number | null
   readonly cost_usd?: number | null
 }

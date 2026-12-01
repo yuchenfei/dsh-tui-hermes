@@ -199,6 +199,75 @@ describe('Hermes event translator', () => {
       .toMatchObject({ type: 'assistant.message', usage: { input: 4, output: 2, cacheWrite: 0 } })
   })
 
+  test('carries canonical session.usage cache counters onto message.complete and fixes zero-input fallback', () => {
+    const { send } = setup()
+    send('message.start')
+    send('session.usage', {
+      input_tokens: 1200,
+      output_tokens: 500,
+      cache_read_tokens: 10200,
+      cache_write_tokens: 600,
+      prompt_tokens: 12000,
+      usage: { input: 1200, output: 500, prompt: 12000, context_used: 6000, context_max: 200000, cache_hit_pct: 85 },
+    })
+    expect(send('message.complete', {
+      text: 'Cached reply',
+      usage: { input: 1200, output: 500, prompt: 12000, cache_hit_pct: 85 },
+    }).events[0]).toMatchObject({
+      type: 'assistant.message',
+      usage: { input: 1200, output: 500, cacheRead: 10200, cacheWrite: 600 },
+    })
+
+    // 100% cache hit: Hermes tui_usage falls back `input = input_tokens or prompt_tokens`
+    send('message.start')
+    send('session.usage', {
+      input_tokens: 0,
+      output_tokens: 300,
+      cache_read_tokens: 12000,
+      cache_write_tokens: 0,
+      prompt_tokens: 12000,
+      usage: { input: 12000, output: 300, prompt: 12000, cache_hit_pct: 100 },
+    })
+    expect(send('message.complete', {
+      text: 'Full cache hit',
+      usage: { input: 12000, output: 300, prompt: 12000, cache_hit_pct: 100 },
+    }).events[0]).toMatchObject({
+      type: 'assistant.message',
+      usage: { input: 0, output: 300, cacheRead: 12000, cacheWrite: 0 },
+    })
+
+    // Next turn without session.usage does not inherit stale cache counters
+    send('message.start')
+    const uncached = send('message.complete', {
+      text: 'No cache',
+      usage: { input: 500, output: 100, prompt: 500 },
+    }).events[0]
+    expect(uncached).toMatchObject({ type: 'assistant.message', usage: { input: 500, output: 100 } })
+    expect(uncached?.type === 'assistant.message' ? uncached.usage?.cacheRead : undefined).toBeUndefined()
+  })
+
+  test('derives cacheRead and cacheWrite from cache_hit_pct when raw cache counters are absent', () => {
+    const { send } = setup()
+    send('message.start')
+    expect(send('message.complete', {
+      text: 'Embedded gateway reply',
+      usage: { input: 1200, output: 500, prompt: 12000, cache_hit_pct: 85 },
+    }).events[0]).toMatchObject({
+      type: 'assistant.message',
+      usage: { input: 1200, output: 500, cacheRead: 10200, cacheWrite: 600 },
+    })
+
+    // 100% cache hit in embedded mode where input === prompt
+    send('message.start')
+    expect(send('message.complete', {
+      text: 'Embedded full hit',
+      usage: { input: 10000, output: 200, prompt: 10000, cache_hit_pct: 100 },
+    }).events[0]).toMatchObject({
+      type: 'assistant.message',
+      usage: { input: 0, output: 200, cacheRead: 10000 },
+    })
+  })
+
   test('suppresses duplicate assistant.message on response_reused, books tool-only usage, and advances step for second tool batch', () => {
     const { send } = setup({ initialModel: 'model-a' })
     send('message.start')

@@ -83,18 +83,65 @@ interface UsageFields extends HermesUsage {
   readonly context_max?: number | null
 }
 
-function toUsage(payload: UsageFields | null | undefined): UsageDelta | undefined {
+interface TurnCacheSnapshot {
+  readonly input?: number
+  readonly prompt?: number
+  readonly cacheRead?: number
+  readonly cacheWrite?: number
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function toUsage(payload: UsageFields | null | undefined, snapshot?: TurnCacheSnapshot): UsageDelta | undefined {
   if (payload == null) return undefined
-  const input = payload.input_tokens ?? payload.prompt_tokens ?? payload.input ?? payload.prompt
-  const output = payload.output_tokens ?? payload.completion_tokens ?? payload.output ?? payload.completion
-  const cacheRead = payload.cache_read_tokens ?? payload.cache_read
-  const cacheWrite = payload.cache_write_tokens ?? payload.cache_creation_tokens ?? payload.cache_write
-  if (input == null && output == null && cacheRead == null && cacheWrite == null) return undefined
+  let input = finiteNumber(payload.input_tokens ?? payload.prompt_tokens ?? payload.input ?? payload.prompt)
+  const output = finiteNumber(payload.output_tokens ?? payload.completion_tokens ?? payload.output ?? payload.completion)
+  let cacheRead = finiteNumber(payload.cache_read_tokens ?? payload.cache_read)
+  let cacheWrite = finiteNumber(payload.cache_write_tokens ?? payload.cache_creation_tokens ?? payload.cache_write)
+  const promptTotal = finiteNumber(payload.prompt_tokens ?? payload.prompt)
+
+  // Hermes `message.complete.usage` (tui_usage / _get_usage) omits raw cache token counts and
+  // only carries `cache_hit_pct`; canonical `session.usage` frames in the same turn carry the
+  // exact `cache_read_tokens` / `cache_write_tokens` / `input_tokens` counters.
+  if (snapshot !== undefined) {
+    if (cacheRead === undefined && snapshot.cacheRead !== undefined) cacheRead = snapshot.cacheRead
+    if (cacheWrite === undefined && snapshot.cacheWrite !== undefined) cacheWrite = snapshot.cacheWrite
+    if (snapshot.input !== undefined && payload.input_tokens == null) {
+      if (snapshot.prompt !== undefined && promptTotal !== undefined && snapshot.prompt === promptTotal) {
+        input = snapshot.input
+      } else if (
+        snapshot.input === 0 && input !== undefined && promptTotal !== undefined
+        && input === promptTotal && (cacheRead ?? 0) + (cacheWrite ?? 0) > 0
+      ) {
+        input = 0
+      }
+    }
+  }
+
+  // Fallback for embedded gateway / ticker-only mode where only `cache_hit_pct` is emitted.
+  const hitPct = finiteNumber(payload.cache_hit_pct)
+  if (cacheRead === undefined && hitPct !== undefined && hitPct >= 0 && hitPct <= 100) {
+    const totalPrompt = promptTotal ?? input
+    if (totalPrompt !== undefined && totalPrompt > 0) {
+      cacheRead = Math.round((hitPct / 100) * totalPrompt)
+      if (input !== undefined) {
+        if (input === totalPrompt || input + cacheRead + (cacheWrite ?? 0) > totalPrompt) {
+          input = Math.max(0, totalPrompt - cacheRead - (cacheWrite ?? 0))
+        } else if (cacheWrite === undefined && totalPrompt > input + cacheRead) {
+          cacheWrite = totalPrompt - input - cacheRead
+        }
+      }
+    }
+  }
+
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) return undefined
   return {
-    ...(input != null ? { input } : {}),
-    ...(output != null ? { output } : {}),
-    ...(cacheRead != null ? { cacheRead } : {}),
-    ...(cacheWrite != null ? { cacheWrite } : {}),
+    ...(input !== undefined ? { input } : {}),
+    ...(output !== undefined ? { output } : {}),
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
   }
 }
 
@@ -132,6 +179,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
   let toolBatchFinished = false
   let settledAssistantInTurn = false
   let attempt: Attempt | undefined
+  let turnCache: TurnCacheSnapshot | undefined
   const openTools = new Map<string, { callId: string; name: string; args: unknown; startedAt: number; subagent: boolean }>()
   const deltaDedup = new Map<string, number>()
   let model = options.initialModel
@@ -230,6 +278,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
     toolBatchFinished = false
     settledAssistantInTurn = false
     attempt = undefined
+    turnCache = undefined
     openTools.clear()
     deltaDedup.clear()
   }
@@ -421,7 +470,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         const shouldSettle = !reuseSuppressed && (blocks.length > 0 || attempt !== undefined)
         if (shouldSettle || reason.kind !== 'completed') ensureTurn(events, time)
         if (shouldSettle && blocks.length > 0) advanceStep(events)
-        const usage = toUsage(message.usage)
+        const usage = toUsage(message.usage, turnCache)
         const amount = message.usage?.cost_usd
         const cost: CostReport | undefined = typeof amount === 'number' && Number.isFinite(amount)
           ? { amount, currency: 'USD', source: 'backend' } : undefined
@@ -455,7 +504,22 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         // billing increment. Emit only `context.usage` here so dsh-TUI's `bookUsage()`
         // does not double-count tokens alongside `message.complete.usage`.
         const report = payload as SessionUsagePayload
-        const tokens: UsageFields = report.usage ?? report
+        const nested: UsageFields | undefined = report.usage ?? undefined
+        const tokens: UsageFields = nested ?? report
+        const rawInput = finiteNumber(report.input_tokens)
+        const rawPrompt = finiteNumber(report.prompt_tokens ?? nested?.prompt_tokens ?? nested?.prompt)
+        const rawCacheRead = finiteNumber(report.cache_read_tokens ?? nested?.cache_read_tokens ?? nested?.cache_read)
+        const rawCacheWrite = finiteNumber(
+          report.cache_write_tokens ?? nested?.cache_write_tokens ?? nested?.cache_creation_tokens ?? nested?.cache_write,
+        )
+        if (rawCacheRead !== undefined || rawCacheWrite !== undefined) {
+          turnCache = {
+            ...(rawInput !== undefined ? { input: rawInput } : {}),
+            ...(rawPrompt !== undefined ? { prompt: rawPrompt } : {}),
+            ...(rawCacheRead !== undefined ? { cacheRead: rawCacheRead } : {}),
+            ...(rawCacheWrite !== undefined ? { cacheWrite: rawCacheWrite } : {}),
+          }
+        }
         const usage = toUsage(tokens) ?? toUsage(report)
         const max = tokens.context_window ?? report.context_window ?? tokens.context_max
         const used = tokens.context_used ?? tokens.total_tokens ?? report.total_tokens ?? tokens.total
