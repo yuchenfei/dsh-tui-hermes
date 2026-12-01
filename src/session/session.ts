@@ -380,8 +380,11 @@ export async function openHermesSession(
 
   const transcriptPager = createHermesTranscriptPager([])
 
-  const applyTranslatedHistory = (messages: readonly TranscriptMessage[]): readonly AgentEvent[] => {
-    const translated = translateHermesHistory(messages, { sessionId, cwd, now })
+  const applyTranslatedHistory = (
+    messages: readonly TranscriptMessage[],
+    rawMessages?: readonly TranscriptMessage[],
+  ): readonly AgentEvent[] => {
+    const translated = translateHermesHistory(messages, { sessionId, cwd, now, rawMessages })
     anchorToRowId = translated.anchorToRowId
     anchorToCount = translated.anchorToCount
     translator.seedCounters(translated.maxSeq, translated.maxTurn)
@@ -389,13 +392,17 @@ export async function openHermesSession(
     return transcriptPager.initialSlice()
   }
 
-  const initialSnapshotMessages = (
-    Array.isArray(snapshot.display_messages) && snapshot.display_messages.length > 0
-      ? snapshot.display_messages
-      : (Array.isArray(snapshot.messages) && snapshot.messages.length > 0 ? snapshot.messages : undefined)
-  ) as readonly TranscriptMessage[] | undefined
-  if (initialSnapshotMessages) {
-    applyTranslatedHistory(initialSnapshotMessages)
+  const snapshotDisplayMessages = Array.isArray(snapshot.display_messages) && snapshot.display_messages.length > 0
+    ? snapshot.display_messages as readonly TranscriptMessage[]
+    : undefined
+  const snapshotRawMessages = Array.isArray(snapshot.messages) && snapshot.messages.length > 0
+    ? snapshot.messages as readonly TranscriptMessage[]
+    : undefined
+  const initialSnapshotMessages = snapshotDisplayMessages ?? snapshotRawMessages
+  if (snapshotDisplayMessages) {
+    applyTranslatedHistory(snapshotDisplayMessages, snapshotRawMessages)
+  } else if (snapshotRawMessages) {
+    applyTranslatedHistory(snapshotRawMessages)
   }
 
   const replayTracker = createSessionReplayTracker()
@@ -1016,7 +1023,7 @@ export async function openHermesSession(
         return []
       }
 
-      if (Array.isArray(snapshot.display_messages) && snapshot.display_messages.length > 0) {
+      if (snapshotDisplayMessages) {
         return transcriptPager.initialSlice()
       }
 
@@ -1025,7 +1032,7 @@ export async function openHermesSession(
         if (disposing) return []
         const messages = Array.isArray(res?.messages) ? res.messages : []
         if (messages.length > 0 || initialSnapshotMessages === undefined) {
-          return applyTranslatedHistory(messages)
+          return applyTranslatedHistory(messages, snapshotRawMessages)
         }
       } catch (error) {
         safeDebug(host, `hermes: session.history fallback to snapshot: ${error instanceof Error ? error.message : String(error)}`)

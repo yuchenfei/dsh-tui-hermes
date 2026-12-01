@@ -40,14 +40,14 @@ export function displayPath(path: string, cwd: string, home?: string): string {
   return path
 }
 
-function asRecord(value: unknown): Rec | undefined {
+export function asRecord(value: unknown): Rec | undefined {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
     return value as Rec
   }
   return undefined
 }
 
-function parseJsonObject(value: unknown): Rec | undefined {
+export function parseJsonObject(value: unknown): Rec | undefined {
   const direct = asRecord(value)
   if (direct !== undefined) return direct
   if (typeof value !== 'string') return undefined
@@ -60,7 +60,7 @@ function parseJsonObject(value: unknown): Rec | undefined {
   }
 }
 
-function nonEmptyStr(value: unknown): string | undefined {
+export function nonEmptyStr(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
@@ -281,6 +281,12 @@ export function presentHermesToolCall(
   const args = parseJsonObject(rawArgs)
 
   switch (name) {
+    case 'delegate_task': {
+      const action = nonEmptyStr(args?.action) ?? 'spawn'
+      if (action === 'spawn') return { card: 'subagent' }
+      const title = `Subagent ${action}`
+      return { card: 'generic', title: withVerb(title, nonEmptyStr(args?.subagent_id)) ?? title, ...OTHER_META }
+    }
     case 'read_file': {
       const path = nonEmptyStr(args?.path)
       if (path === undefined) return context === undefined ? undefined : { card: 'generic', title: `Read ${context}`, ...READ_META }
@@ -441,6 +447,13 @@ export function presentHermesToolResult(
   }
 
   switch (name) {
+    case 'delegate_task': {
+      if ((nonEmptyStr(args?.action) ?? 'spawn') === 'spawn' && parsed?.error) {
+        const errorText = String(parsed.error)
+        return { text: errorText, isError: true, errorText }
+      }
+      break
+    }
     case 'read_file': {
       if (parsed === undefined) break
       const err = nonEmptyStr(parsed.error)

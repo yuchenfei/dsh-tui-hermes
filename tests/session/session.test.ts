@@ -606,6 +606,87 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
 })
 
 describe('openHermesSession — Phase 3 capabilities & history integration', () => {
+  test('restores tool outputs on the resume display timeline', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const readText = '1|First line\n2|Second line'
+    const terminalText = 'first output\nsecond output\n'
+    const displayDiff = '@@ -1 +1 @@\n-before\n+after'
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1',
+      stored_session_id: 'stored-resume-1',
+      subscription_id: 'sub-r1',
+      running: false,
+      display_messages: [
+        { role: 'user', display_kind: 'steer', row_id: 8, text: 'Use the second file' },
+        { role: 'tool', name: 'read_file', args: { path: 'notes.txt' }, tool_call_id: 'read' },
+        { role: 'tool', name: 'terminal', args: { command: 'ls' }, tool_call_id: 'run' },
+        { role: 'tool', name: 'patch', args: { path: 'notes.txt' }, tool_call_id: 'edit',
+          content: JSON.stringify({ diff: displayDiff }) },
+        { role: 'assistant', row_id: 12, text: 'Done' },
+      ],
+      messages: [
+        { role: 'user', content: '[System: Mid-turn steering] Use the second file' },
+        { role: 'user', display_kind: 'hidden', content: 'Internal trigger' },
+        { role: 'tool', tool_call_id: 'read', content: JSON.stringify({ content: readText }) },
+        { role: 'tool', tool_call_id: 'run', content: JSON.stringify({ output: terminalText, exit_code: 0 }) },
+        { role: 'tool', tool_call_id: 'edit', content: JSON.stringify({ diff: 'Raw diff' }) },
+        { role: 'assistant', content: 'Done' },
+      ],
+    }))
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      const events = await session.history()
+      expect(events.filter(event => event.type === 'user.message' || event.type === 'assistant.message')).toMatchObject([
+        { type: 'user.message', anchor: 'hermes-row-8', text: 'Use the second file' },
+        { type: 'assistant.message', anchor: 'hermes-row-12', blocks: [{ type: 'text', text: 'Done' }] },
+      ])
+      expect(events.filter(event => event.type === 'tool.result')).toMatchObject([
+        { callId: 'read', text: readText, presentation: { card: 'read', content: [{ type: 'text', text: readText }] } },
+        { callId: 'run', text: terminalText, presentation: { card: 'terminal', output: terminalText, exitCode: 0 } },
+        { callId: 'edit', text: displayDiff, presentation: { card: 'diff' } },
+      ])
+      expect(gateway.rpcCalls.some(call => call.method === 'session.history')).toBe(false)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('restores tool outputs on the session.history fallback timeline', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const readText = '1|Stored contents'
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1',
+      stored_session_id: 'stored-resume-1',
+      subscription_id: 'sub-r1',
+      running: false,
+      messages: [{ role: 'tool', tool_call_id: 'read', content: JSON.stringify({ content: readText }) }],
+    }))
+    gateway.onRpc('session.history', () => ({
+      messages: [{ role: 'tool', tool_call_id: 'read', name: 'read_file', args: { path: 'notes.txt' } }],
+    }))
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      const events = await session.history()
+      expect(events.filter(event => event.type === 'tool.result')).toMatchObject([
+        { callId: 'read', text: readText, presentation: { card: 'read', path: 'notes.txt' } },
+      ])
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
   test('resumes session, replays session.history via transcript pager, and seeds live turn/seq counters', async () => {
     const { gateway, client, lease } = makeHarness({ canonical: true })
     const messages = Array.from({ length: 24 }, (_, idx) => [

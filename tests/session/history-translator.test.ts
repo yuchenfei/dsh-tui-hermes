@@ -7,7 +7,145 @@ const now = () => TIME
 
 const textBlock = (text: string) => ({ type: 'text', text })
 
+const delegationResult = (result: object, args = {}, callId = 'call-delegate') => ({
+  role: 'tool', name: 'delegate_task', tool_call_id: callId, args, content: JSON.stringify(result),
+})
+
+const backgroundDispatch = (...subagentIds: string[]) => delegationResult({
+  status: 'dispatched', mode: 'background', count: subagentIds.length,
+  delegation_id: 'deleg_e15a8990', subagent_ids: subagentIds, goals: ['Review the code', 'Run checks'],
+}, { tasks: [{ option: 'review' }, {}] })
+
+const batchHeader = '[ASYNC DELEGATION BATCH COMPLETE — deleg_e15a8990]'
+
 describe('Hermes history translation', () => {
+  test('settles a background agent from the Hermes batch notification', () => {
+    const { events, anchorToRowId, anchorToCount } = history.translateHermesHistory([
+      { role: 'user', row_id: 1, text: 'Review this change' },
+      backgroundDispatch('sa-0-51242360'),
+      {
+        role: 'user', row_id: 3, display_kind: 'async_delegation_complete',
+        display_metadata: { display_text: 'Subagent Task Completed: Review the code' },
+        content: [
+          batchHeader,
+          'A background fan-out unit you dispatched earlier — 1 subagent(s) — has finished; its consolidated results are below.',
+          '',
+          '--- ✓ TASK 1/1: Review the code  (status=completed, api_calls=9, 185.39s) ---',
+          '  Review passed.  ',
+          'Full live transcript (complete tool/assistant trace): /path/to/trace.jsonl',
+          '',
+          '[INTERNAL NOTIFICATION — act on this result]',
+        ].join('\n'),
+      },
+      { role: 'assistant', text: 'The review passed.' },
+    ], { now })
+    expect(events.find(event => event.type === 'tool.call')).toMatchObject({ presentation: { card: 'subagent' } })
+    expect(events.filter(event => event.type === 'subagent.start' || event.type === 'subagent.end')).toEqual([
+      { type: 'subagent.start', agentId: 'sa-0-51242360', parentCallId: 'call-delegate', description: 'Review the code', kind: 'review', background: true, depth: 1, time: TIME },
+      { type: 'subagent.end', agentId: 'sa-0-51242360', status: 'completed', summary: 'Review passed.', usage: { durationMs: 185390 }, time: TIME },
+    ])
+    const notification = events.findIndex(event => event.type === 'turn.start' && event.origin === 'notification')
+    expect(events[notification - 1]).toMatchObject({ type: 'turn.end', turn: 1 })
+    expect(events[notification + 1]).toEqual({ type: 'notice', level: 'info', text: 'Subagent Task Completed: Review the code' })
+    expect(events.find(event => event.type === 'assistant.message')).toMatchObject({ turn: 2 })
+    expect(events.filter(event => event.type === 'user.message')).toHaveLength(1)
+    expect(anchorToRowId.has('hermes-row-3')).toBe(false)
+    expect(anchorToCount.has('hermes-row-3')).toBe(false)
+  })
+
+  test('replays legacy fan-out notifications with a distinct card for each task', () => {
+    const { events } = history.translateHermesHistory([
+      backgroundDispatch('sa-first', 'sa-second'),
+      { role: 'user', content: [
+        batchHeader,
+        '--- ✓ TASK 1/2: Review the code  (status=done) ---',
+        'Review passed.',
+        '--- ✗ TASK 2/2: Run checks\non Node  (status=timeout, 0.0015s) ---',
+        'Partial output:',
+        'Checks timed out.',
+        '[INTERNAL NOTIFICATION — act on this result]',
+      ].join('\r\n') },
+    ], { now })
+    const starts = events.filter(event => event.type === 'subagent.start')
+    expect(starts.map(event => event.agentId)).toEqual(['sa-first', 'sa-second'])
+    for (const start of starts) expect(start).not.toHaveProperty('parentCallId')
+    expect(events.filter(event => event.type === 'subagent.end')).toEqual([
+      { type: 'subagent.end', agentId: 'sa-first', status: 'completed', summary: 'Review passed.', time: TIME },
+      { type: 'subagent.end', agentId: 'sa-second', status: 'failed', summary: 'Partial output:\r\nChecks timed out.', usage: { durationMs: 2 }, time: TIME },
+    ])
+    expect(events).toContainEqual({ type: 'notice', level: 'info', text: '2 background agents finished' })
+    expect(events.some(event => event.type === 'user.message')).toBe(false)
+  })
+
+  test('starts and settles a task whose dispatch predates the history window', () => {
+    const { events } = history.translateHermesHistory([
+      { role: 'user', content: `${batchHeader}\n--- ✗ TASK 2/2: Run checks  (status=interrupted) ---\nStopped.` },
+    ], { now })
+    expect(events.slice(0, 3)).toEqual([
+      { type: 'subagent.start', agentId: 'deleg_e15a8990-task-2', description: 'Run checks', background: true, depth: 1, time: TIME },
+      { type: 'subagent.end', agentId: 'deleg_e15a8990-task-2', status: 'cancelled', summary: 'Stopped.', time: TIME },
+      { type: 'turn.start', turn: 1, origin: 'notification', time: TIME },
+    ])
+  })
+
+  test('settles a legacy single completion without a task block', () => {
+    const { events } = history.translateHermesHistory([
+      backgroundDispatch('sa-first'),
+      { role: 'user', content: '[ASYNC DELEGATION COMPLETE — deleg_e15a8990]\nOriginal goal: Review the code\nStatus: completed   API calls: 3   Duration: 2.25s\n--- RESULT ---\nReviewed.' },
+    ], { now })
+    expect(events.filter(event => event.type === 'subagent.end')).toEqual([
+      { type: 'subagent.end', agentId: 'sa-first', status: 'completed', summary: 'Reviewed.', usage: { durationMs: 2250 }, time: TIME },
+    ])
+  })
+
+  test('replays synchronous delegation as an immediate start and end', () => {
+    const args = JSON.stringify({ action: 'spawn', tasks: [{ goal: 'Inspect code', option: 'review' }] })
+    const { events } = history.translateHermesHistory([
+      { role: 'assistant', tool_calls: [{ id: 'call-delegate', function: { name: 'delegate_task', arguments: args } }] },
+      delegationResult({ results: [{ task_index: 0, subagent_id: 'sa-sync', status: 'completed', summary: '  Done.  ', duration_seconds: 1.25 }] }),
+    ], { now })
+    const startIndex = events.findIndex(event => event.type === 'subagent.start')
+    expect(events.slice(startIndex, startIndex + 2)).toEqual([
+      { type: 'subagent.start', agentId: 'sa-sync', parentCallId: 'call-delegate', description: 'Inspect code', kind: 'review', background: false, depth: 1, time: TIME },
+      { type: 'subagent.end', agentId: 'sa-sync', status: 'completed', summary: 'Done.', usage: { durationMs: 1250 }, time: TIME },
+    ])
+  })
+
+  test('closes a dangling background subagent after the last turn', () => {
+    const { events } = history.translateHermesHistory([backgroundDispatch('sa-first')], { now })
+    expect(events.at(-2)?.type).toBe('turn.end')
+    expect(events.at(-1)).toEqual({ type: 'subagent.end', agentId: 'sa-first', status: 'unknown', time: TIME })
+  })
+
+  test.each([
+    { content: '{"error":"No model configured"}' },
+    { content: '', is_error: true, error: 'No model configured' },
+  ])('shows a spawn error when its raw card is suppressed (%j)', fields => {
+    const { events } = history.translateHermesHistory([{ ...delegationResult({}), ...fields }], { now })
+    expect(events).toContainEqual({ type: 'notice', level: 'error', text: 'No model configured', callId: 'call-delegate' })
+    expect(events.some(event => event.type === 'subagent.start')).toBe(false)
+  })
+
+  test('translates synthetic user rows into notices without creating user prompts or anchors', () => {
+    const { events, anchorToCount } = history.translateHermesHistory([
+      { role: 'user', text: 'Original prompt', timestamp: TIME },
+      { role: 'user', display_kind: 'process_complete', content: 'Raw process output', timestamp: TIME + 1 },
+      { role: 'user', display_kind: 'auto_continue', content: 'Raw continuation' },
+      { role: 'user', display_kind: 'model_switch', display_metadata: { display_text: 'Switched to model A' } },
+      { role: 'user', display_kind: 'personality_switch' },
+      { role: 'user', display_kind: 'internal_notification', content: 'Raw internal data' },
+    ], { now })
+    expect(events.filter(event => event.type === 'user.message')).toHaveLength(1)
+    expect([...anchorToCount.keys()]).toEqual(['hermes-msg-0'])
+    expect(events.filter(event => event.type === 'notice').map(event => event.text)).toEqual([
+      'Background process finished', 'Resumed interrupted turn', 'Switched to model A', 'Personality changed',
+    ])
+    expect(events.filter(event => event.type === 'turn.start')).toEqual([
+      { type: 'turn.start', origin: 'user', turn: 1, time: TIME, userMessageId: 'hermes-msg-0' },
+      { type: 'turn.start', origin: 'notification', turn: 2, time: TIME + 1 },
+    ])
+  })
+
   test('restores user and assistant rows with stable anchors and normalized timestamps', () => {
     expect(typeof history.translateHermesHistory).toBe('function')
     const result = history.translateHermesHistory([
@@ -105,6 +243,85 @@ describe('Hermes history translation', () => {
       { type: 'step.end', turn: 1, step: 1 },
       { type: 'turn.end', turn: 1, reason: { kind: 'completed' }, time: TIME },
     ] satisfies AgentEvent[])
+  })
+
+  test('backfills structured tool results by call ID', () => {
+    const readText = '1|First line\n2|Second line'
+    const terminalText = 'first output\nsecond output\n'
+    const { events } = history.translateHermesHistory([
+      { role: 'tool', name: 'read_file', args: { path: 'notes.txt' }, tool_call_id: 'read' },
+      { role: 'assistant', display_kind: 'tool', name: 'terminal', args: { command: 'ls' }, tool_call_id: 'run', text: '' },
+      { role: 'tool', name: 'search_files', args: { target: 'files', pattern: '*.txt' }, tool_call_id: 'search' },
+    ], { now, rawMessages: [
+      { role: 'tool', tool_call_id: 'search', content: JSON.stringify({ files: ['a.txt', 'b.txt'], total_count: 2 }) },
+      { role: 'tool', tool_call_id: 'run', content: JSON.stringify({ output: terminalText, exit_code: 0 }) },
+      { role: 'tool', tool_call_id: 'read', content: JSON.stringify({ content: readText }) },
+    ] })
+
+    expect(events.filter(event => event.type === 'tool.result')).toMatchObject([
+      { callId: 'read', text: readText, content: [textBlock(readText)],
+        presentation: { card: 'read', path: 'notes.txt', content: [textBlock(readText)] } },
+      { callId: 'run', text: terminalText, content: [textBlock(terminalText)],
+        presentation: { card: 'terminal', output: terminalText, exitCode: 0 } },
+      { callId: 'search', text: 'a.txt\nb.txt', content: [textBlock('a.txt\nb.txt')],
+        presentation: { card: 'search', shape: 'paths', paths: ['a.txt', 'b.txt'], total: 2 } },
+    ])
+  })
+
+  test('preserves tool result text and content from display rows', () => {
+    const { events } = history.translateHermesHistory([
+      { role: 'tool', name: 'patch', tool_call_id: 'edit', content: 'Display patch' },
+      { role: 'tool', name: 'write_file', tool_call_id: 'write', text: 'Display write result' },
+    ], { now, rawMessages: [
+      { role: 'tool', tool_call_id: 'edit', content: 'Raw patch' },
+      { role: 'tool', tool_call_id: 'write', content: 'Raw write result' },
+    ] })
+
+    expect(events.filter(event => event.type === 'tool.result').map(event => event.text)).toEqual([
+      'Display patch', 'Display write result',
+    ])
+  })
+
+  test('extracts only text blocks from array-form raw tool content', () => {
+    const { events } = history.translateHermesHistory([
+      { role: 'tool', tool_call_id: 'blocks' },
+    ], { now, rawMessages: [
+      { role: 'tool', tool_call_id: 'blocks', content: [textBlock('First'), { type: 'image' }, textBlock('Second')] },
+    ] })
+
+    expect(events.filter(event => event.type === 'tool.result')).toMatchObject([
+      { callId: 'blocks', text: 'First\nSecond', content: [textBlock('First\nSecond')] },
+    ])
+  })
+
+  test('leaves tool rows empty without matching raw tool text', () => {
+    const { events } = history.translateHermesHistory([
+      { role: 'tool', row_id: 42 },
+      { role: 'tool', tool_call_id: 'unmatched' },
+      { role: 'tool', tool_call_id: 'assistant' },
+      { role: 'tool', tool_call_id: 'empty-text' },
+    ], { now, rawMessages: [
+      { role: 'tool', content: 'Missing call ID' },
+      { role: 'tool', tool_call_id: '', content: 'Empty call ID' },
+      { role: 'tool', tool_call_id: 'hermes-tool-42', content: 'Synthetic call ID' },
+      { role: 'tool', tool_call_id: 'unrelated', content: 'Unrelated result' },
+      { role: 'assistant', display_kind: 'tool', tool_call_id: 'assistant', content: 'Non-tool raw row' },
+      { role: 'tool', tool_call_id: 'empty-text', content: '' },
+    ] })
+
+    expect(events.filter(event => event.type === 'tool.result')).toMatchObject([
+      { callId: 'hermes-tool-42', text: '' },
+      { callId: 'unmatched', text: '' },
+      { callId: 'assistant', text: '' },
+      { callId: 'empty-text', text: '' },
+    ])
+  })
+
+  test('translates the same history with omitted or empty raw messages', () => {
+    const messages = [{ role: 'tool', tool_call_id: 'missing' }]
+    expect(history.translateHermesHistory(messages, { now, rawMessages: [] })).toEqual(
+      history.translateHermesHistory(messages, { now }),
+    )
   })
 
   test('closes an open turn before emitting a compaction summary', () => {

@@ -14,6 +14,7 @@ import { acquireHermesGateway, type AcquireGatewayOptions } from '../hermes/pool
 import {
   extractMutationFence,
   isMethodNotFoundError,
+  transcriptNotificationKind,
   type CanonicalSessionListRow,
   type LegacySessionListRow,
   type ProjectSessionRow,
@@ -174,7 +175,7 @@ function previewEntry(row: TranscriptMessage): PreviewEntry | undefined {
     text = parts.join('\n')
     if (!text.trim() && role === 'user' && hasImage) text = '[image]'
   }
-  if (!text.trim()) return undefined
+  if (!text.trim() || transcriptNotificationKind(row.display_kind, role === 'user' ? text : '') !== undefined) return undefined
   return { role, text, at: timestamp == null ? undefined : epochMs(timestamp) }
 }
 

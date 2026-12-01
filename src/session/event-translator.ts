@@ -132,7 +132,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
   let toolBatchFinished = false
   let settledAssistantInTurn = false
   let attempt: Attempt | undefined
-  const openTools = new Map<string, { callId: string; name: string; args: unknown; startedAt: number }>()
+  const openTools = new Map<string, { callId: string; name: string; args: unknown; startedAt: number; subagent: boolean }>()
   const deltaDedup = new Map<string, number>()
   let model = options.initialModel
   let title = options.initialTitle
@@ -347,7 +347,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
           ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
           context: tool.context,
         })
-        openTools.set(callId, { callId, name, args: rawArgs, startedAt: time })
+        openTools.set(callId, { callId, name, args: rawArgs, startedAt: time, subagent: presentation?.card === 'subagent' })
         events.push({
           type: 'tool.call', seq: nextSeq(), anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time,
           ...(presentation === undefined ? {} : { presentation }),
@@ -391,6 +391,9 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
           ...(presented.isError && presented.errorText !== undefined ? { errorText: presented.errorText } : {}),
           ...(presented.presentation === undefined ? {} : { presentation: presented.presentation }),
         })
+        if (open?.subagent && presented.errorText !== undefined) {
+          events.push({ type: 'notice', level: 'error', text: presented.errorText, callId })
+        }
         if (openTools.size === 0) {
           if (attempt !== undefined) {
             // The projector drops provisional rows at attempt end. Settle the

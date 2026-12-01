@@ -202,6 +202,26 @@ test('canonical preview reads through skipped rows and returns the latest visibl
   ])
 })
 
+test.each([true, false])('preview skips synthetic notifications (canonical=%s)', async canonical => {
+  const { catalog, gateway } = setup(canonical)
+  const rows = [
+    { role: 'user', text: 'Please review this' },
+    { role: 'assistant', text: 'Review started' },
+    { role: 'user', display_kind: 'async_delegation_complete', text: '[ASYNC DELEGATION BATCH COMPLETE — deleg_e15a8990]' },
+    { role: 'user', display_kind: 'process_complete', text: 'Process completed with raw output' },
+    ...['auto_continue', 'model_switch', 'personality_switch', 'internal_notification'].map(display_kind => ({
+      role: 'user', display_kind, text: `Raw ${display_kind}`,
+    })),
+    { role: 'user', content: [{ type: 'text', text: '  [ASYNC DELEGATION COMPLETE - old-id]\nLegacy notice' }] },
+  ]
+  if (canonical) gateway.onRpc('session.transcript', () => ({ session_id: 'chat', rows }))
+  else gateway.onRpc('session.history', () => ({ messages: rows }))
+  expect(await catalog.preview?.('chat', { limit: 2 })).toEqual([
+    { role: 'user', text: 'Please review this', at: undefined },
+    { role: 'assistant', text: 'Review started', at: undefined },
+  ])
+})
+
 test('preview discards stale rows when the transcript cursor resets', async () => {
   const { catalog, gateway } = setup()
   gateway.onRpc('session.transcript', ({ cursor }) => ({

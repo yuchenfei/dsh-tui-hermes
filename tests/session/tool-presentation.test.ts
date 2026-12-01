@@ -10,6 +10,21 @@ import {
 const CWD = '/Users/dev/project'
 
 describe('Hermes tool presentation', () => {
+  test.each([{}, { action: 'spawn' }])('suppresses the raw delegation spawn card for %j', args => {
+    expect(presentHermesToolCall('delegate_task', args)).toEqual({ card: 'subagent' })
+  })
+
+  test.each([
+    ['list', undefined, 'Subagent list'],
+    ['steer', 'sa-1', 'Subagent steer sa-1'],
+    ['stop', 'sa-1', 'Subagent stop sa-1'],
+    ['continue', 'sa-1', 'Subagent continue sa-1'],
+  ])('labels the %s delegation control card', (action, subagent_id, title) => {
+    expect(presentHermesToolCall('delegate_task', { action, subagent_id })).toEqual({
+      card: 'generic', title, category: 'other',
+    })
+  })
+
   test('formats paths relative to cwd when inside it and ~/ when inside home', () => {
     const home = '/Users/dev'
     expect(displayPath('/Users/dev/project/src/index.ts', CWD, home)).toBe('src/index.ts')

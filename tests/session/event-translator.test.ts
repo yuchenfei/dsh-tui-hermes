@@ -24,6 +24,17 @@ function batch(wake: TranslatedBatch['wake'], ...events: AgentEvent[]): Translat
 }
 
 describe('Hermes event translator', () => {
+  test.each([
+    { is_error: true, error: 'No model configured' },
+    { result: { error: 'No model configured' } },
+  ])('reports errors from a suppressed live delegation spawn (%j)', fields => {
+    const { send } = setup()
+    send('tool.start', { tool_id: 'delegate', name: 'delegate_task', args: { tasks: [{ goal: 'Review' }] } })
+    expect(send('tool.complete', { tool_id: 'delegate', ...fields }).events).toContainEqual({
+      type: 'notice', level: 'error', text: 'No model configured', callId: 'delegate',
+    })
+  })
+
   test('preserves the streamed assistant rows around a tool call and wakes at the source cadence', () => {
     let time = TIME
     const { send, translator } = setup({ now: () => time })

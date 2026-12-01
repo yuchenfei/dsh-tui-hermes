@@ -829,6 +829,22 @@ export interface TranscriptMessage {
   readonly [key: string]: unknown
 }
 
+export function transcriptNotificationKind(displayKind: string | null | undefined, text: string) {
+  if (/^\[ASYNC DELEGATION(?:\s+BATCH)?\s+COMPLETE\b/u.test(text.trimStart())) {
+    return 'async_delegation_complete'
+  }
+  switch (displayKind) {
+    case 'async_delegation_complete':
+    case 'process_complete':
+    case 'auto_continue':
+    case 'model_switch':
+    case 'personality_switch':
+    case 'internal_notification':
+      return displayKind
+  }
+  return undefined
+}
+
 export interface SessionHistoryResult {
   readonly count?: number
   readonly messages: readonly TranscriptMessage[]
