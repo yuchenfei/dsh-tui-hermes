@@ -312,7 +312,6 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         return batch('frame')
       }
       case 'reasoning.delta':
-      case 'thinking.delta':
       case 'reasoning.available': {
         const delta = payload as StreamDeltaPayload
         const text = delta.text ?? delta.delta
@@ -320,6 +319,11 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         emitDelta(events, now(), { kind: 'reasoning', text }, 0, delta.segment)
         return batch('frame')
       }
+      case 'thinking.delta':
+        // Hermes `thinking.delta` carries quiet-mode skin spinner frames
+        // (e.g. `(=^･ω･^=) kneading the problem...`) and provider-wait notices,
+        // not model reasoning. Keep them out of transcript reasoning blocks.
+        return batch('none')
       case 'message.interim': {
         const interim = payload as MessageInterimPayload
         if (typeof interim.text !== 'string' || interim.text === '' || interim.already_streamed) return batch('none')

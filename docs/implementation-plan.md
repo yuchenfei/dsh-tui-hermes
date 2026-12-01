@@ -200,7 +200,7 @@ dsh-tui-hermes/
 | --- | --- | --- |
 | `message.start` | `turn.start` / `step.start`（若尚未开启） | `'sync'` |
 | `message.delta` | 流式文本增量事件（按 `turn`/`segment`/`offset` 去重） | `'frame'` |
-| `reasoning.delta` / `thinking.delta` | 流式 reasoning/thinking 增量事件 | `'frame'` |
+| `reasoning.delta` / `reasoning.available` | 流式/整段模型 reasoning 增量事件（`thinking.delta` 为皮肤 spinner/等待文案，不进入 reasoning 正文） | `'frame'` |
 | `message.complete` | 完整 `assistant.message` + `step.end` + `turn.end({ kind: 'completed' })` | `'sync'` |
 | `tool.start` / `tool.generating` | `tool.call`（按 `tool_id` → `callId` 绑定） | `'sync'` / `'frame'` |
 | `tool.progress` | 工具进度更新 / `notice` | `'frame'` |
