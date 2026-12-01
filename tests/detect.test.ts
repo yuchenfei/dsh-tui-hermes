@@ -120,7 +120,7 @@ describe('resolveHermesExecutable', () => {
     const env = { PATH: '/stale:/dead:/working' }
     const runCommand: NonNullable<DetectDeps['runCommand']> = async (command, args, options) => {
       commands.push([command, args])
-      expect(options).toMatchObject({ env, timeout: 5000, windowsHide: true })
+      expect(options).toMatchObject({ env, timeout: 12_000, windowsHide: true })
       if (command === 'which') return '/stale/hermes\n/dead/hermes\n/working/hermes\n'
       if (command === '/working/hermes') return 'Hermes Agent v0.23.4'
       return undefined
@@ -184,6 +184,39 @@ describe('resolveHermesExecutable', () => {
       ...homeDeps,
       runCommand: async () => undefined,
     })).toBeUndefined()
+  })
+
+  test('skips --version probe when probeVersion is false', async () => {
+    const calls: [string, readonly string[]][] = []
+    const result = await resolveHermesExecutable({}, {
+      ...homeDeps,
+      existsSync: path => path === '/usr/local/bin/hermes',
+      runCommand: async (command, args) => {
+        calls.push([command, args])
+        if (command === 'which') return '/usr/local/bin/hermes\n'
+        throw new Error('unexpected --version probe')
+      },
+      probeVersion: false,
+    })
+    expect(result).toEqual({ path: '/usr/local/bin/hermes', source: 'path' })
+    expect(calls).toEqual([['which', ['-a', 'hermes']]])
+  })
+
+  test('falls back to well-known POSIX install paths when which finds nothing', async () => {
+    const result = await resolveHermesExecutable({}, {
+      ...homeDeps,
+      homedir: () => '/Users/alice',
+      existsSync: path => path === '/Users/alice/.local/bin/hermes',
+      runCommand: async (command) => {
+        if (command === 'which') return undefined
+        return 'Hermes Agent v0.23.4'
+      },
+    })
+    expect(result).toEqual({
+      path: '/Users/alice/.local/bin/hermes',
+      source: 'path',
+      version: '0.23.4',
+    })
   })
 })
 

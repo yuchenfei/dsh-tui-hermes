@@ -61,6 +61,7 @@ type RunCommand = (
 
 export interface DetectDeps extends HomeDeps {
   readonly runCommand?: RunCommand
+  readonly probeVersion?: boolean
 }
 
 export interface HermesExecutable {
@@ -72,7 +73,18 @@ export interface HermesExecutable {
 const runCommand: RunCommand = (command, args, options) => new Promise(resolve => {
   try {
     execFile(command, args, options, (error, stdout) => {
-      resolve(error === null ? stdout : undefined)
+      if (error === null) {
+        resolve(stdout)
+        return
+      }
+      // `hermes --version` prints the version banner immediately and then runs a
+      // synchronous update check (up to 8s). Keep the already-printed version on timeout.
+      const killed = (error as NodeJS.ErrnoException & { killed?: boolean; signal?: string })
+      if (killed.killed && killed.signal === 'SIGKILL' && parseHermesVersion(stdout) !== undefined) {
+        resolve(stdout)
+        return
+      }
+      resolve(undefined)
     })
   } catch {
     resolve(undefined)
@@ -85,10 +97,12 @@ export async function resolveHermesExecutable(
 ): Promise<HermesExecutable | undefined> {
   const run = deps.runCommand ?? runCommand
   const windows = (deps.platform ?? process.platform) === 'win32'
-  const options = { env, timeout: 5000, windowsHide: true, encoding: 'utf8', killSignal: 'SIGKILL' } as const
+  const probeVersion = deps.probeVersion ?? true
+  const options = { env, timeout: 12_000, windowsHide: true, encoding: 'utf8', killSignal: 'SIGKILL' } as const
   const probe = async (path: string, source: HermesExecutable['source']): Promise<HermesExecutable | undefined> => {
     const isWinBatch = windows && /\.(?:cmd|bat)$/iu.test(path)
     if (isWinBatch && /["\r\n]/u.test(path)) return undefined
+    if (!probeVersion) return { path, source }
     const output = isWinBatch
       ? await run(env.ComSpec?.trim() || 'cmd.exe', ['/d', '/s', '/c', `"${path}" --version`], options)
       : await run(path, ['--version'], options)
@@ -101,12 +115,28 @@ export async function resolveHermesExecutable(
   if (configured) return probe(configured, 'env')
 
   const output = await run(windows ? 'where' : 'which', windows ? ['hermes'] : ['-a', 'hermes'], options)
-  if (output === undefined) return undefined
-
   const exists = deps.existsSync ?? existsSync
-  for (const line of output.split(/\r?\n/u)) {
-    const candidate = line.trim()
-    if (!candidate || !exists(candidate)) continue
+  const tried = new Set<string>()
+  const candidates: string[] = []
+  if (output !== undefined) {
+    for (const line of output.split(/\r?\n/u)) {
+      const candidate = line.trim()
+      if (candidate) candidates.push(candidate)
+    }
+  }
+  if (!windows) {
+    const home = (deps.homedir ?? homedir)()
+    if (home) {
+      candidates.push(
+        posix.join(home, '.local', 'bin', 'hermes'),
+        posix.join(home, '.hermes', 'hermes-agent', '.hermes', 'bin', 'hermes'),
+      )
+    }
+  }
+  for (const candidate of candidates) {
+    if (tried.has(candidate)) continue
+    tried.add(candidate)
+    if (!exists(candidate)) continue
     const executable = await probe(candidate, 'path')
     if (executable) return executable
   }

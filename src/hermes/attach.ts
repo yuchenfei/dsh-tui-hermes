@@ -210,6 +210,7 @@ export async function attachHermesGateway(options: AttachHermesOptions = {}): Pr
   const resolveExecutable = options.resolveExecutable ?? (e => resolveHermesExecutable(e, {
     ...(options.platform === undefined ? {} : { platform: options.platform }),
     ...(windows ? { runCommand: runWindowsProbe } : {}),
+    probeVersion: false,
   }))
 
   let executable: HermesExecutable | undefined
