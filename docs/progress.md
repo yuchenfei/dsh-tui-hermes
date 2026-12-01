@@ -3,7 +3,7 @@
 ## Current State
 
 - **Active Phase**: Phase 3（历史、离线目录与 Hermes 原生能力对齐）已完成 → 下一阶段 **Phase 4（三层验证与发布收敛）**
-- **Next Action**: 推进 Phase 4 三层验证与发布收敛：补齐 Layer 1 边界/异常路径离线测试覆盖、确认 Layer 2 `bun run verify:admission` 与 Node ≥ 24.9.0 零依赖/零副作用门禁，并按 `docs/implementation-plan.md` §5 Phase 4 执行 Layer 3 真实 TTY + 本地 Hermes Gateway 8 项端到端冒烟清单（含 `/model`、`/compact`、`/btw`、图片粘贴、Hermes 专属斜杠命令、多题 `clarify`、危险命令审批弹窗、`/doctor`、MCP、gateway 重启 `--recover` 与干净退出）。
+- **Next Action**: 按 `docs/implementation-plan.md` §5 Phase 4 执行 Layer 3 真实 TTY 与本地 Hermes Gateway 的端到端冒烟清单。
 - **Local Host (`DSH_TUI_DIR`)**: `../dsh-TUI`（`@deepseek-harness-tui/dsh-tui@0.20.2`，含 `vendor/dsh-std` 子模块与完整 `pnpm install` 构建产物）
 - **Blockers**: 无（交互式 TTY 实机 8 项端到端冒烟留待 Phase 4 Layer 3 统一验收）
 
@@ -44,8 +44,8 @@
 - [x] `dsh-plugin.json` 更新至完整 15 项 `capabilities`，离线单测（283 tests / 1099 assertions）、`bun run verify:admission` 与 Node v26 实机本地 Hermes Gateway 无头联调全绿（交互式 TTY 端到端冒烟留待 Phase 4 Layer 3）
 
 ### Phase 4 — 三层验证与发布收敛
-- [ ] Layer 1：完整离线 `bun test` 套件通过
-- [ ] Layer 2：`bun run verify:admission` + Node ≥ 24.9.0 零副作用/零依赖检查通过
+- [x] Layer 1：完整离线 `bun test` 套件通过
+- [x] Layer 2：`bun run verify:admission` + Node ≥ 24.9.0 零副作用/零依赖检查通过
 - [ ] Layer 3：真实 TTY + 本地 Hermes Gateway 8 项冒烟清单全部通过（见 `docs/implementation-plan.md` §5 Phase 4）
 
 ---
@@ -76,3 +76,9 @@
 ### Session 5 (2026-12-01)
 - 新增 `src/session/tool-presentation.ts`，将 Hermes 内置工具（`read_file`、`terminal`、`execute_code`、`search_files`、`patch`、`write_file`、`web_search`、`web_extract`、`skill_view`/`skills_list`、`memory`、`mcp__*` 及带 `context` 的扩展工具）的调用参数与 JSON 返回值映射为 `dsh-TUI` `ToolCallPresentation` / `ToolResultPresentation` 结构化卡片（含非 terminal 卡片前置类型动词、`Grep`/`Glob <path> (<pattern>)` 标题格式及 `cwd` 相对路径 / 家目录 `~/` 缩短），并接入 `event-translator.ts`（实时事件）与 `history-translator.ts`（历史回放）及 `session.ts`（透传 `cwd`）。
 - 补齐 `tests/session/tool-presentation.test.ts`；全量验证通过：`bun run typecheck`、`bun run build`（`dist/backend.js` 189.0 KB，Node ESM 门禁通过）、`bun test`（290 pass / 0 fail / 1138 assertions）、`bun run verify:admission` 全绿。
+
+### Session 6 (2026-12-01)
+- **历史工具输出回填**：`translateHermesHistory` 支持传入 `rawMessages`，在 `session.resume` 与 `session.history` 回退路径均按 `tool_call_id` 从 `snapshot.messages` 回填 `display_messages` 省略的非编辑类工具（`read_file`、`terminal`、`search_files` 等）输出，同时保留 `display_messages` 时间线与已有工具内容。
+- **历史子代理卡片与合成通知**：`tool-presentation.ts` 将 `delegate_task` 派发映射为 `{ card: 'subagent' }`（管理类 `list`/`steer`/`stop`/`continue` 保留简洁通用卡片）；`history-translator.ts` 回放后台/同步 `delegate_task` 为 `subagent.start` / `subagent.end`，解析 `[ASYNC DELEGATION BATCH COMPLETE — ...]` 及旧版单任务通知结算子代理并转为 `notification` 回合与精简 `notice`，同时处理 `process_complete`/`auto_continue`/`model_switch`/`personality_switch`/`internal_notification` 等合成 `display_kind` 行；`event-translator.ts` 补齐实时派发失败的 `error` notice；`catalog.ts` 预览过滤合成通知行。
+- **CLI 探测与 attach 启动防误报**：`attach.ts` 连接 Gateway 时传入 `probeVersion: false` 跳过每次 `hermes --version` 探测（避免同步更新检查超时触发误报 `ENOENT`）；`detect.ts` 将 `--version` 超时由 5s 提至 12s、保留超时前已打印版本号，并在 `which` 未命中时回退检查 `~/.local/bin/hermes` 与 `~/.hermes/hermes-agent/.hermes/bin/hermes`。
+- **全量验证通过**：`bun run check`（`typecheck`、`dist/backend.js` 198.9 KB Node ESM 门禁、`bun test` 318 pass / 0 fail / 1187 assertions）与 `bun run verify:admission` 全绿；下一步按 `docs/implementation-plan.md` §5 Phase 4 执行 Layer 3 真实 TTY + 本地 Hermes Gateway 冒烟清单。
