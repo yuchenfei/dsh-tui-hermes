@@ -86,6 +86,7 @@ interface TrackedFollowup {
   readonly text: string
   readonly placement: 'followup'
   readonly admissionId?: string
+  observedQueued?: boolean
 }
 
 export interface OpenHermesSessionOptions {
@@ -307,6 +308,8 @@ export async function openHermesSession(
   const backlog: Array<{ readonly events: readonly AgentEvent[]; readonly meta: AgentEventMeta }> = []
   const heldRecoveryEvents: GatewayEventEnvelope[] = []
   const trackedQueue = new Map<string, TrackedFollowup>()
+  let submissionsInFlight = 0
+  const heldSubmissionEvents: Array<{ envelope: GatewayEventEnvelope; skipReplayObserve: boolean }> = []
 
   const emit = (
     events: readonly AgentEvent[],
@@ -564,26 +567,25 @@ export async function openHermesSession(
     emit(events, 'sync')
   }
 
-  const reconcileTrackedQueue = (pending: readonly CanonicalPendingAdmission[] | null | undefined): void => {
+  const reconcileTrackedQueue = (
+    pending: readonly CanonicalPendingAdmission[] | null | undefined,
+    bufferedDuringSubmission = false,
+  ): void => {
     if (!Array.isArray(pending) || trackedQueue.size === 0) return
-    const stillQueuedInputIds = new Set<string>()
-    const stillQueuedAdmissionIds = new Set<string>()
-    for (const row of pending) {
-      // On canonical gateways, `status === 'started'` with `steering !== true` means
-      // the follow-up has already been claimed as the running turn.
-      if (row.status === 'queued' || (row.status === 'started' && row.steering === true)) {
-        if (typeof row.input_id === 'string' && row.input_id !== '') stillQueuedInputIds.add(row.input_id)
-        if (typeof row.admission_id === 'string' && row.admission_id !== '') stillQueuedAdmissionIds.add(row.admission_id)
-      }
-    }
     const claimedEntries: TrackedFollowup[] = []
-    for (const [id, entry] of [...trackedQueue]) {
-      const stillQueued = stillQueuedInputIds.has(id)
-        || (entry.admissionId !== undefined && stillQueuedAdmissionIds.has(entry.admissionId))
-      if (!stillQueued) {
-        trackedQueue.delete(id)
-        claimedEntries.push(entry)
+    for (const [id, entry] of trackedQueue) {
+      const row = pending.find(row => row.input_id === id
+        || (entry.admissionId !== undefined && row.admission_id === entry.admissionId))
+      if (row?.status === 'queued' || (row?.status === 'started' && row.steering === true)) {
+        entry.observedQueued = true
+        continue
       }
+      const started = row?.status === 'started' && row.steering !== true
+      // Buffered snapshots may predate this admission. Fresh snapshots (including
+      // recovery) are authoritative even if its queued/start events were missed.
+      if (!started && client.isCanonical && bufferedDuringSubmission && !entry.observedQueued) continue
+      trackedQueue.delete(id)
+      claimedEntries.push(entry)
     }
     emitClaimedFollowups(claimedEntries)
   }
@@ -612,9 +614,17 @@ export async function openHermesSession(
     return eventSessionId === sessionId || eventSessionId === storedSessionId
   }
 
-  const processEvent = (envelope: GatewayEventEnvelope, skipReplayObserve: boolean): void => {
+  const processEvent = (
+    envelope: GatewayEventEnvelope,
+    skipReplayObserve: boolean,
+    bufferedDuringSubmission = false,
+  ): void => {
     if (disposing) return
     if (!matchesSession(envelope.session_id)) return
+    if (submissionsInFlight > 0) {
+      heldSubmissionEvents.push({ envelope, skipReplayObserve })
+      return
+    }
 
     if (typeof envelope.execution_generation === 'number' && Number.isFinite(envelope.execution_generation)) {
       executionGeneration = envelope.execution_generation
@@ -714,7 +724,7 @@ export async function openHermesSession(
           baseRunning = info.running
         }
         syncLocalInfoFields(info)
-        reconcileTrackedQueue(info.pending_submissions ?? info.pending)
+        reconcileTrackedQueue(info.pending_submissions ?? info.pending, bufferedDuringSubmission)
         break
       }
       case 'message.start':
@@ -950,6 +960,27 @@ export async function openHermesSession(
     })
   }
 
+  // WebSocket dispatch can deliver admission/turn events before the RPC's
+  // promise continuation runs. Register the input before translating those events.
+  // client.request bounds the hold with its RPC timeout (120s by default);
+  // rejection and timeout both release the events through finally.
+  const withSubmissionEvents = async <T>(submit: () => Promise<T>): Promise<T> => {
+    submissionsInFlight += 1
+    try {
+      return await submit()
+    } finally {
+      submissionsInFlight -= 1
+      while (submissionsInFlight === 0 && heldSubmissionEvents.length > 0) {
+        const held = heldSubmissionEvents.shift()!
+        try {
+          processEvent(held.envelope, held.skipReplayObserve, true)
+        } catch (error) {
+          safeDebug(host, `hermes: buffered event failed (${held.envelope.type}): ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+  }
+
   const buildInterruptParams = (): Record<string, unknown> => ({
     session_id: sessionId,
     ...(client.isCanonical && executionGeneration !== undefined ? { execution_generation: executionGeneration } : {}),
@@ -1117,18 +1148,20 @@ export async function openHermesSession(
 
       switch (placement) {
         case 'turn': {
-          const result = await client.request<PromptSubmitResult>(
-            'prompt.submit',
-            buildSubmitParams(input, effectiveText, false, attachments),
-          )
-          if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
-            executionGeneration = result.execution_generation
-          }
-          if (result?.status === 'rejected') {
-            return { accepted: false, dropped: true, reason: 'Prompt was rejected by Hermes gateway' }
-          }
-          emitUserMessage(input, effectiveText)
-          return { accepted: true }
+          return withSubmissionEvents(async () => {
+            const result = await client.request<PromptSubmitResult>(
+              'prompt.submit',
+              buildSubmitParams(input, effectiveText, false, attachments),
+            )
+            if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
+              executionGeneration = result.execution_generation
+            }
+            if (result?.status === 'rejected') {
+              return { accepted: false, dropped: true, reason: 'Prompt was rejected by Hermes gateway' }
+            }
+            emitUserMessage(input, effectiveText)
+            return { accepted: true }
+          })
         }
 
         case 'steer': {
@@ -1146,62 +1179,66 @@ export async function openHermesSession(
               ? { execution_generation: executionGeneration }
               : {}),
           }
-          let result: SessionSteerResult
-          try {
-            result = await client.request<SessionSteerResult>('session.steer', steerParams)
-          } catch (error) {
-            if (isUndeliveredCorrectionRefusal(error)) {
+          return withSubmissionEvents(async () => {
+            let result: SessionSteerResult
+            try {
+              result = await client.request<SessionSteerResult>('session.steer', steerParams)
+            } catch (error) {
+              if (isUndeliveredCorrectionRefusal(error)) {
+                return {
+                  accepted: false,
+                  dropped: true,
+                  reason: error instanceof Error ? error.message : String(error),
+                }
+              }
+              throw error
+            }
+            if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
+              executionGeneration = result.execution_generation
+            }
+            if (result?.status === 'rejected') {
+              // Canonical `session.steer` guarantees non-delivery ONLY when `delivered === false`.
+              const guaranteedUndelivered = result.delivered === false
+                || (!client.isCanonical && result.delivered === undefined)
               return {
                 accepted: false,
-                dropped: true,
-                reason: error instanceof Error ? error.message : String(error),
+                ...(guaranteedUndelivered ? { dropped: true } : {}),
+                reason: 'Hermes rejected steer for the current turn',
               }
             }
-            throw error
-          }
-          if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
-            executionGeneration = result.execution_generation
-          }
-          if (result?.status === 'rejected') {
-            // Canonical `session.steer` guarantees non-delivery ONLY when `delivered === false`.
-            const guaranteedUndelivered = result.delivered === false
-              || (!client.isCanonical && result.delivered === undefined)
-            return {
-              accepted: false,
-              ...(guaranteedUndelivered ? { dropped: true } : {}),
-              reason: 'Hermes rejected steer for the current turn',
-            }
-          }
-          emitUserMessage(input, effectiveText)
-          return { accepted: true }
+            emitUserMessage(input, effectiveText)
+            return { accepted: true }
+          })
         }
 
         case 'followup': {
-          const result = await client.request<PromptSubmitResult>(
-            'prompt.submit',
-            buildSubmitParams(input, effectiveText, true, attachments),
-          )
-          if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
-            executionGeneration = result.execution_generation
-          }
-          if (result?.status === 'rejected') {
-            return { accepted: false, dropped: true, reason: 'Queued follow-up was rejected by Hermes gateway' }
-          }
-          // If the prior turn finished just before submit arrived, Hermes starts the turn immediately.
-          if (result?.status === 'started' || result?.status === 'streaming') {
-            emitUserMessage(input, effectiveText)
+          return withSubmissionEvents(async () => {
+            const result = await client.request<PromptSubmitResult>(
+              'prompt.submit',
+              buildSubmitParams(input, effectiveText, true, attachments),
+            )
+            if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
+              executionGeneration = result.execution_generation
+            }
+            if (result?.status === 'rejected') {
+              return { accepted: false, dropped: true, reason: 'Queued follow-up was rejected by Hermes gateway' }
+            }
+            // If the prior turn finished just before submit arrived, Hermes starts the turn immediately.
+            if (result?.status === 'started' || result?.status === 'streaming') {
+              emitUserMessage(input, effectiveText)
+              return { accepted: true }
+            }
+            trackedQueue.set(input.clientMessageId, {
+              id: input.clientMessageId,
+              text: input.text || effectiveText,
+              placement: 'followup',
+              ...(typeof result?.admission_id === 'string' && result.admission_id !== ''
+                ? { admissionId: result.admission_id }
+                : {}),
+            })
+            emit([{ type: 'pending.changed', items: currentPendingItems() }], 'sync')
             return { accepted: true }
-          }
-          trackedQueue.set(input.clientMessageId, {
-            id: input.clientMessageId,
-            text: input.text || effectiveText,
-            placement: 'followup',
-            ...(typeof result?.admission_id === 'string' && result.admission_id !== ''
-              ? { admissionId: result.admission_id }
-              : {}),
           })
-          emit([{ type: 'pending.changed', items: currentPendingItems() }], 'sync')
-          return { accepted: true }
         }
 
         case 'now': {
@@ -1210,18 +1247,20 @@ export async function openHermesSession(
           } catch (error) {
             safeDebug(host, `hermes: pre-submit interrupt skipped: ${error instanceof Error ? error.message : String(error)}`)
           }
-          const result = await client.request<PromptSubmitResult>(
-            'prompt.submit',
-            buildSubmitParams(input, effectiveText, false, attachments),
-          )
-          if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
-            executionGeneration = result.execution_generation
-          }
-          if (result?.status === 'rejected') {
-            return { accepted: false, dropped: true, reason: 'Immediate prompt was rejected by Hermes gateway' }
-          }
-          emitUserMessage(input, effectiveText)
-          return { accepted: true }
+          return withSubmissionEvents(async () => {
+            const result = await client.request<PromptSubmitResult>(
+              'prompt.submit',
+              buildSubmitParams(input, effectiveText, false, attachments),
+            )
+            if (typeof result?.execution_generation === 'number' && Number.isFinite(result.execution_generation)) {
+              executionGeneration = result.execution_generation
+            }
+            if (result?.status === 'rejected') {
+              return { accepted: false, dropped: true, reason: 'Immediate prompt was rejected by Hermes gateway' }
+            }
+            emitUserMessage(input, effectiveText)
+            return { accepted: true }
+          })
         }
       }
     },
@@ -1282,6 +1321,7 @@ export async function openHermesSession(
         listeners.clear()
         backlog.length = 0
         heldRecoveryEvents.length = 0
+        heldSubmissionEvents.length = 0
       })()
       return disposePromise
     },

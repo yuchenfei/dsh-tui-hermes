@@ -25,7 +25,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void
   }
 }
 
-function makeHarness(options?: Parameters<typeof createMockGateway>[0]) {
+function makeHarness(options?: Parameters<typeof createMockGateway>[0], requestTimeoutMs?: number) {
   const gateway = createMockGateway(options)
   let released = false
   const client = createHermesGatewayClient({
@@ -34,6 +34,7 @@ function makeHarness(options?: Parameters<typeof createMockGateway>[0]) {
     heartbeatIntervalMs: 0,
     reconnectBaseMs: 15,
     reconnectMaxMs: 40,
+    ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
   })
   const lease = {
     client,
@@ -412,6 +413,236 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       await client.close()
     }
   })
+
+  test('claims the first followup before its answer when admission events beat the submit continuation', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway)
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    const push = (type: string, payload: Record<string, unknown>, admission_id?: string) =>
+      gateway.pushEvent({ type, session_id: 'live-sess-1', payload, ...(admission_id && { admission_id }) })
+    gateway.onRpc('prompt.submit', params => {
+      const row = { admission_id: 'first-admission', input_id: params.input_id, status: 'queued' }
+      push('session.info', { pending: [] }) // snapshot from before this admission
+      push('session.info', { pending: [row] })
+      push('message.start', {}, row.admission_id)
+      push('session.info', { pending: [{ ...row, status: 'started' }] })
+      return { status: 'queued', admission_id: row.admission_id }
+    })
+    try {
+      await session.submit({ text: 'First question?', clientMessageId: 'first' }, 'followup')
+      push('message.complete', { text: 'Answer', status: 'completed' }, 'first-admission')
+      push('session.info', { pending: [] })
+      const timeline = events.flatMap(e => {
+        if (e.type === 'pending.changed') return e.claimed ?? e.items.map(i => `queued-${i.id}`)
+        return ['user.message', 'turn.start', 'assistant.message'].includes(e.type) ? [e.type] : []
+      })
+      expect(timeline).toEqual(['queued-first', 'user.message', 'first', 'turn.start', 'assistant.message'])
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('claims an unobserved admission from a fresh empty snapshot after submit', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway)
+    gateway.onRpc('session.interrupt', () => ({ interrupted: true }))
+    gateway.onRpc('prompt.submit', () => ({ status: 'queued', admission_id: 'unobserved' }))
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    try {
+      await session.submit({ text: 'Already consumed', clientMessageId: 'unobserved-input' }, 'followup')
+      gateway.pushEvent({ type: 'session.info', session_id: 'live-sess-1', payload: { pending: [] } })
+      expect(events.filter(e => e.type === 'user.message').map(e => e.id)).toEqual(['unobserved-input'])
+      expect(await session.cancel('interrupt')).toEqual({ outcome: 'confirmed', stillQueued: [] })
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('keeps a followup pending when a buffered snapshot predates its admission', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway)
+    gateway.onRpc('session.interrupt', () => ({ interrupted: true }))
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    gateway.onRpc('prompt.submit', () => {
+      gateway.pushEvent({ type: 'session.info', session_id: 'live-sess-1', payload: { pending: [] } })
+      return { status: 'queued', admission_id: 'waiting-admission' }
+    })
+    try {
+      await session.submit({ text: 'Wait for my turn', clientMessageId: 'waiting' }, 'followup')
+      expect(events.some(e => e.type === 'user.message')).toBe(false)
+      expect(await session.cancel('interrupt')).toEqual({ outcome: 'unknown', stillQueued: ['waiting'] })
+      gateway.pushEvent({
+        type: 'message.start', session_id: 'live-sess-1', admission_id: 'waiting-admission', payload: {},
+      })
+      expect(events.filter(e => e.type === 'user.message').map(e => e.id)).toEqual(['waiting'])
+      expect(await session.cancel('interrupt')).toEqual({ outcome: 'confirmed', stillQueued: [] })
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  for (const placement of ['turn', 'now', 'followup'] as const) {
+    test(`orders ${placement} input before a whole turn delivered before the submit response`, async () => {
+      const { gateway, client, lease } = makeHarness({ canonical: true })
+      installDefaultCreateHandler(gateway)
+      gateway.onRpc('session.interrupt', () => ({ interrupted: true }))
+      const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+      const events: AgentEvent[] = []
+      session.subscribe(batch => events.push(...batch))
+      gateway.onRpc('prompt.submit', () => {
+        // No pending snapshot: admission_id on message.start must be sufficient.
+        gateway.pushEvent({ type: 'message.start', session_id: 'live-sess-1', admission_id: 'fast', payload: {} })
+        gateway.pushEvent({
+          type: 'message.complete', session_id: 'live-sess-1', admission_id: 'fast',
+          payload: { text: 'Fast answer', status: 'completed' },
+        })
+        return { status: placement === 'followup' ? 'queued' : 'started', admission_id: 'fast' }
+      })
+      try {
+        expect(await session.submit({ text: 'Quick question.', clientMessageId: 'fast-input' }, placement))
+          .toEqual({ accepted: true })
+        expect(events.filter(e => ['user.message', 'turn.start', 'assistant.message', 'turn.end'].includes(e.type))
+          .map(e => e.type)).toEqual(['user.message', 'turn.start', 'assistant.message', 'turn.end'])
+        expect(events.filter(e => e.type === 'user.message').map(e => e.id)).toEqual(['fast-input'])
+        expect(await session.cancel('interrupt')).toEqual({ outcome: 'confirmed', stillQueued: [] })
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    })
+  }
+
+  test('orders an accepted steer before response text delivered ahead of its RPC reply', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway)
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    gateway.pushEvent({ type: 'message.start', session_id: 'live-sess-1', payload: {} })
+    gateway.onRpc('session.steer', () => {
+      gateway.pushEvent({ type: 'message.delta', session_id: 'live-sess-1', payload: { text: 'New direction' } })
+      return { status: 'queued', delivered: true }
+    })
+    try {
+      expect(await session.submit({ text: 'Change direction', clientMessageId: 'steer-input' }, 'steer'))
+        .toEqual({ accepted: true })
+      expect(events.filter(e => ['user.message', 'assistant.delta'].includes(e.type)).map(e => e.type))
+        .toEqual(['user.message', 'assistant.delta'])
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  for (const failure of ['rejected', 'rpc-error'] as const) {
+    test(`releases prior-turn events after a ${failure} followup without adding its input`, async () => {
+      const { gateway, client, lease } = makeHarness({ canonical: true })
+      installDefaultCreateHandler(gateway)
+      gateway.onRpc('session.interrupt', () => ({ interrupted: true }))
+      const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+      const events: AgentEvent[] = []
+      session.subscribe(batch => events.push(...batch))
+      gateway.pushEvent({ type: 'message.start', session_id: 'live-sess-1', payload: {} })
+      gateway.onRpc('prompt.submit', () => {
+        gateway.pushEvent({
+          type: 'message.complete', session_id: 'live-sess-1', payload: { text: 'Prior answer', status: 'completed' },
+        })
+        if (failure === 'rpc-error') throw new Error('submit failed')
+        return { status: 'rejected' }
+      })
+      try {
+        const submission = session.submit({ text: 'Undelivered', clientMessageId: 'failed-input' }, 'followup')
+        if (failure === 'rpc-error') await expect(submission).rejects.toThrow('submit failed')
+        else expect(await submission).toMatchObject({ accepted: false, dropped: true })
+        expect(events.some(e => e.type === 'user.message')).toBe(false)
+        expect(events.filter(e => e.type === 'assistant.message').map(e => e.blocks)).toEqual([[{ type: 'text', text: 'Prior answer' }]])
+        expect(await session.cancel('interrupt')).toEqual({ outcome: 'confirmed', stillQueued: [] })
+        // Subsequent live events still flow after the failed submission releases its hold.
+        gateway.pushEvent({ type: 'message.start', session_id: 'live-sess-1', payload: {} })
+        expect(events.filter(e => e.type === 'turn.start')).toHaveLength(2)
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    })
+  }
+
+  test('releases buffered approvals and deltas when a submit RPC times out', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true }, 25)
+    installDefaultCreateHandler(gateway)
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    gateway.pushEvent({ type: 'message.start', session_id: 'live-sess-1', payload: {} })
+    gateway.onRpc('prompt.submit', () => {
+      gateway.pushEvent({ type: 'message.delta', session_id: 'live-sess-1', payload: { text: 'Prior turn text' } })
+      gateway.pushEvent({
+        type: 'approval.request', session_id: 'live-sess-1',
+        payload: { kind: 'approval', prompt_id: 'held-approval', execution_generation: 1, command: 'rm tmp' },
+      })
+      return new Promise(() => {})
+    })
+    try {
+      await expect(session.submit({ text: 'Waiting', clientMessageId: 'timeout-input' }, 'followup'))
+        .rejects.toThrow('Hermes RPC timed out after 25ms (prompt.submit)')
+      expect(events.some(e => e.type === 'assistant.delta')).toBe(true)
+      expect(session.capabilities.permissions!.pending().map(p => p.requestId)).toEqual(['held-approval'])
+      expect(session.status).toBe('requires-action')
+      expect(events.some(e => e.type === 'user.message')).toBe(false)
+      gateway.pushEvent({ type: 'session.updated', session_id: 'live-sess-1', payload: { title: 'Still live' } })
+      expect(events.some(e => e.type === 'session.title' && e.title === 'Still live')).toBe(true)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  for (const outcome of ['accepted', 'rpc-error'] as const) {
+    test(`isolates buffered event errors from the ${outcome} submit result`, async () => {
+      const { gateway, client, lease } = makeHarness({ canonical: true })
+      installDefaultCreateHandler(gateway)
+      const diagnostics: string[] = []
+      let callsUntilThrow = 0
+      const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost({
+        debug: message => { diagnostics.push(message) },
+      }), {
+        lease,
+        now: () => {
+          if (callsUntilThrow > 0 && --callsUntilThrow === 0) throw new Error('event translation failed')
+          return 123
+        },
+      })
+      const events: AgentEvent[] = []
+      session.subscribe(batch => events.push(...batch))
+      gateway.onRpc('prompt.submit', () => {
+        // Accepted submits timestamp user.message before replaying message.start.
+        callsUntilThrow = outcome === 'accepted' ? 2 : 1
+        gateway.pushEvent({ type: 'message.start', session_id: 'live-sess-1', payload: {} })
+        gateway.pushEvent({ type: 'session.updated', session_id: 'live-sess-1', payload: { title: 'After bad event' } })
+        if (outcome === 'rpc-error') throw new Error('original submit failure')
+        return { status: 'started' }
+      })
+      try {
+        const submission = session.submit({ text: 'Question', clientMessageId: 'replay-error' }, 'turn')
+        if (outcome === 'rpc-error') await expect(submission).rejects.toThrow('original submit failure')
+        else expect(await submission).toEqual({ accepted: true })
+        expect(events.some(e => e.type === 'session.title' && e.title === 'After bad event')).toBe(true)
+        expect(diagnostics.some(message => message.includes('message.start') && message.includes('event translation failed'))).toBe(true)
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    })
+  }
 
   test('reconnects and fills missed events incrementally via session.events.since + approval.pending reconciliation', async () => {
     const { gateway, client, lease } = makeHarness({ canonical: true, replayEpoch: 'ep-1' })
