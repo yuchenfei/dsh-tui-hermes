@@ -60,6 +60,19 @@ export function parseJsonObject(value: unknown): Rec | undefined {
   }
 }
 
+function parseToolResult(name: string, value: unknown): Rec | undefined {
+  const parsed = parseJsonObject(value)
+  if (parsed !== undefined || typeof value !== 'string') return parsed
+  const text = value.trim()
+  const opening = `<untrusted_tool_result source="${name}">\n`
+  const closing = '\n</untrusted_tool_result>'
+  if (!text.startsWith(opening) || !text.endsWith(closing)) return undefined
+  // Hermes puts a trust-boundary notice before the JSON. Unwrap only for display;
+  // the stored result and the model's untrusted-data boundary remain intact.
+  const bodyStart = text.indexOf('\n\n', opening.length)
+  return bodyStart === -1 ? undefined : parseJsonObject(text.slice(bodyStart + 2, -closing.length))
+}
+
 export function nonEmptyStr(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
@@ -203,7 +216,7 @@ function formatWebSearchResults(parsed: Rec): string | undefined {
   return blocks.length > 0 ? blocks.join('\n\n') : undefined
 }
 
-function formatWebExtractResults(parsed: Rec): string | undefined {
+function formatWebExtractResults(parsed: Rec): { text: string; allFailed: boolean } | undefined {
   const data = asRecord(parsed.data)
   const results = Array.isArray(parsed.results)
     ? parsed.results
@@ -212,6 +225,7 @@ function formatWebExtractResults(parsed: Rec): string | undefined {
       : undefined
   if (results === undefined || results.length === 0) return undefined
   const sections: string[] = []
+  let allFailed = true
   for (const item of results) {
     const rec = asRecord(item)
     if (rec === undefined) continue
@@ -222,7 +236,8 @@ function formatWebExtractResults(parsed: Rec): string | undefined {
     const header = title !== undefined && url !== undefined
       ? `${title} (${url})`
       : (title ?? url)
-    const body = content ?? (error !== undefined ? `Error: ${error}` : undefined)
+    const body = error !== undefined ? `Error: ${error}` : content
+    if (error === undefined) allFailed = false
     if (header !== undefined && body !== undefined) {
       sections.push(`${header}\n${body}`)
     } else if (body !== undefined) {
@@ -231,7 +246,7 @@ function formatWebExtractResults(parsed: Rec): string | undefined {
       sections.push(header)
     }
   }
-  return sections.length > 0 ? sections.join('\n\n') : undefined
+  return sections.length > 0 ? { text: sections.join('\n\n'), allFailed } : undefined
 }
 
 function formatSkillsList(parsed: Rec): string | undefined {
@@ -431,9 +446,75 @@ export function presentHermesToolResult(
 ): PresentedToolResult {
   const cwd = options.cwd ?? ''
   const args = parseJsonObject(rawArgs)
-  const parsed = parseJsonObject(rawResult) ?? parseJsonObject(options.resultText)
+  const parsed = parseToolResult(name, rawResult) ?? parseToolResult(name, options.resultText)
   const gatewayError = nonEmptyStr(options.error)
   const isError = options.isError === true || gatewayError !== undefined
+
+  // dsh-TUI renders isError results as error text only. A structured execution
+  // result reports failure via the terminal card's exit code instead.
+  if ((name === 'terminal' || name === 'execute_code') && parsed !== undefined) {
+    const shell = name === 'terminal'
+    const output = str(parsed.output) ?? ''
+    const err = nonEmptyStr(parsed.error)
+    if (shell && parsed.status === 'pending_approval') {
+      const reason = nonEmptyStr(parsed.description)
+      const text = nonEmptyStr(parsed.user_summary) ?? (reason ? `Awaiting approval: ${reason}` : 'Awaiting approval')
+      return { text, isError: true, errorText: text }
+    }
+    // Hermes also supplies exit codes for pre-execution refusals and runner failures.
+    if (shell && (parsed.status === 'blocked' || parsed.status === 'disabled' || parsed.status === 'degraded'
+      || parsed.status === 'error' || (err !== undefined && (parsed.exit_code === -1 || parsed.exit_code == null)))) {
+      const text = nonEmptyStr(parsed.user_summary) ?? err ?? gatewayError ?? 'Terminal execution failed'
+      return { text, isError: true, errorText: text }
+    }
+    const failedStatus = parsed.status === 'error' || parsed.status === 'timeout'
+    const exitCode = shell ? finiteNum(parsed.exit_code) : (failedStatus || err !== undefined ? 1 : 0)
+    const executionFailed = shell ? exitCode !== undefined && exitCode !== 0 : failedStatus
+    if (!isError || executionFailed) {
+      const detail = nonEmptyStr(parsed.user_summary) ?? err ?? gatewayError
+        ?? nonEmptyStr(parsed.exit_code_meaning)
+      // Hermes includes timeout notices and the last traceback line in stdout as well as error.
+      const body = `\n${output.trimEnd()}`
+      const diagnostic = detail?.trimEnd()
+      const alreadyShown = diagnostic !== undefined
+        && (body.endsWith(`\n${diagnostic}`) || body.endsWith(`\n⏰ ${diagnostic}`))
+      const text = detail === undefined || alreadyShown ? output
+        : `${output}${output === '' || output.endsWith('\n') ? '' : '\n'}${detail}`
+      return {
+        text,
+        isError: false,
+        presentation: {
+          card: 'terminal',
+          output: text,
+          ...(exitCode === undefined ? {} : { exitCode }),
+          ...(shell ? EXEC_META : CODE_EXEC_META),
+        },
+      }
+    }
+  }
+
+  if (name === 'web_extract' && parsed !== undefined && nonEmptyStr(parsed.error) === undefined) {
+    const formatted = formatWebExtractResults(parsed)
+    if (formatted !== undefined) {
+      const failed = isError || formatted.allFailed
+      if (failed) {
+        return {
+          text: formatted.text,
+          isError: true,
+          errorText: gatewayError === undefined ? formatted.text : `${gatewayError}\n${formatted.text}`,
+        }
+      }
+      return {
+        text: formatted.text,
+        isError: false,
+        presentation: {
+          card: 'generic',
+          content: [{ type: 'text', text: formatted.text }],
+          ...WEB_FETCH_META,
+        },
+      }
+    }
+  }
 
   if (isError) {
     const parsedError = nonEmptyStr(parsed?.error)
@@ -477,41 +558,6 @@ export function presentHermesToolResult(
           ...(viewPath === undefined ? {} : { path: viewPath }),
           content: [{ type: 'text', text: content }],
           ...READ_META,
-        },
-      }
-    }
-    case 'terminal': {
-      if (parsed === undefined) break
-      const output = str(parsed.output) ?? ''
-      const exitCode = finiteNum(parsed.exit_code)
-      const err = nonEmptyStr(parsed.error)
-      const combined = output !== '' ? output : (err ?? '')
-      return {
-        text: combined,
-        isError: false,
-        presentation: {
-          card: 'terminal',
-          output: combined,
-          ...(exitCode === undefined ? {} : { exitCode }),
-          ...EXEC_META,
-        },
-      }
-    }
-    case 'execute_code': {
-      if (parsed === undefined) break
-      const output = str(parsed.output) ?? ''
-      const err = nonEmptyStr(parsed.error)
-      const status = nonEmptyStr(parsed.status)
-      const failed = status === 'error' || status === 'timeout' || err !== undefined
-      const combined = output !== '' ? output : (err ?? '')
-      return {
-        text: combined,
-        isError: false,
-        presentation: {
-          card: 'terminal',
-          output: combined,
-          exitCode: failed ? 1 : 0,
-          ...CODE_EXEC_META,
         },
       }
     }
@@ -712,18 +758,6 @@ export function presentHermesToolResult(
       const err = nonEmptyStr(parsed.error)
       if (err !== undefined) {
         return { text: err, isError: true, errorText: err }
-      }
-      const formatted = formatWebExtractResults(parsed)
-      if (formatted !== undefined) {
-        return {
-          text: formatted,
-          isError: false,
-          presentation: {
-            card: 'generic',
-            content: [{ type: 'text', text: formatted }],
-            ...WEB_FETCH_META,
-          },
-        }
       }
       break
     }
