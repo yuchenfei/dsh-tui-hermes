@@ -340,9 +340,9 @@ describe('Hermes history translation', () => {
         time: TIME, canonical: true, blocks: [textBlock('Before')] },
       { type: 'step.end', turn: 1, step: 1 },
       { type: 'turn.end', turn: 1, reason: { kind: 'completed' }, time: TIME },
-      { type: 'user.message', id: 'hermes-row-20', anchor: 'hermes-row-20', seq: 2, time: TIME + 1000,
+      { type: 'user.message', id: 'hermes-compaction-20', anchor: 'hermes-compaction-20', seq: 2, time: TIME + 1000,
         source: 'compaction', text: 'Summary', blocks: [textBlock('Summary')], compactPreview: '8 messages compacted' },
-      { type: 'user.message', id: 'hermes-msg-2', anchor: 'hermes-msg-2', seq: 3, time: TIME,
+      { type: 'user.message', id: 'hermes-compaction-index-2', anchor: 'hermes-compaction-index-2', seq: 3, time: TIME,
         source: 'compaction', text: 'Context compacted', blocks: [textBlock('Context compacted')] },
       { type: 'turn.start', turn: 2, origin: 'system', time: TIME },
       { type: 'step.start', turn: 2, step: 1 },
@@ -351,8 +351,8 @@ describe('Hermes history translation', () => {
       { type: 'step.end', turn: 2, step: 1 },
       { type: 'turn.end', turn: 2, reason: { kind: 'completed' }, time: TIME },
     ] satisfies AgentEvent[])
-    expect([...anchorToRowId]).toEqual([['hermes-row-20', 20]])
-    expect([...anchorToCount]).toEqual([['hermes-msg-0', 1], ['hermes-row-20', 2], ['hermes-msg-2', 3], ['hermes-msg-3', 4]])
+    expect([...anchorToRowId]).toEqual([['hermes-compaction-20', 20]])
+    expect([...anchorToCount]).toEqual([['hermes-msg-0', 1], ['hermes-compaction-20', 2], ['hermes-compaction-index-2', 3], ['hermes-msg-3', 4]])
     expect(maxSeq).toBe(4)
     expect(maxTurn).toBe(2)
   })
@@ -364,6 +364,144 @@ describe('Hermes history translation', () => {
     ], { now })).toEqual({
       events: [], anchorToRowId: new Map(), anchorToCount: new Map(), maxSeq: 0, maxTurn: 0,
     })
+  })
+})
+
+describe('insertStoredCompactions', () => {
+  test('places a trailing compaction after rowless tool rows so the turn stays intact', () => {
+    const user = { role: 'user', row_id: 1, text: 'Inspect notes' }
+    const assistant = {
+      role: 'assistant', row_id: 2, text: 'Reading notes',
+      tool_calls: [{ id: 'c1', function: { name: 'read', arguments: '{"path":"notes"}' } }],
+    }
+    const tool = { role: 'tool', tool_call_id: 'c1', name: 'read', text: 'contents' }
+    const compaction = {
+      role: 'system', row_kind: 'compaction', row_id: 4, content: 'Summary after tool', compacted_messages: 3,
+    }
+    const messages = [user, assistant, tool]
+    const stored = [
+      { role: 'user', row_id: 1, content: 'Inspect notes' },
+      { role: 'assistant', row_id: 2, content: 'Reading notes', tool_calls: assistant.tool_calls },
+      { role: 'tool', row_id: 3, tool_call_id: 'c1', content: 'contents' },
+      compaction,
+    ]
+
+    const merged = history.insertStoredCompactions(messages, stored)
+    expect(merged).toEqual([user, assistant, tool, compaction])
+
+    const { events, maxTurn } = history.translateHermesHistory(merged, { now })
+    expect(maxTurn).toBe(1)
+    expect(events.map(event => event.type)).toEqual([
+      'turn.start',
+      'user.message',
+      'step.start',
+      'assistant.message',
+      'tool.call',
+      'tool.result',
+      'step.end',
+      'turn.end',
+      'user.message',
+    ])
+    expect(events.find(event => event.type === 'assistant.message')).toMatchObject({ turn: 1, step: 1 })
+    expect(events.find(event => event.type === 'tool.result')).toMatchObject({ turn: 1, step: 1, callId: 'c1', text: 'contents' })
+    expect(events.at(-1)).toMatchObject({
+      type: 'user.message', source: 'compaction', id: 'hermes-compaction-4', text: 'Summary after tool',
+      compactPreview: '3 messages compacted',
+    })
+  })
+
+  test('inserts a compaction before a pure tool-call turn whose display rows omit row_id', () => {
+    const user = { role: 'user', row_id: 1, text: 'First prompt' }
+    const reply = { role: 'assistant', row_id: 2, text: 'First reply' }
+    const toolOne = { role: 'tool', tool_call_id: 'c2', name: 'terminal', text: 'ok' }
+    const toolTwo = { role: 'assistant', display_kind: 'tool', tool_call_id: 'c3', name: 'read', text: 'data' }
+    const after = { role: 'assistant', row_id: 7, text: 'Done' }
+    const compaction = { role: 'system', row_kind: 'compaction', row_id: 3, content: 'Compacted before tools' }
+
+    const merged = history.insertStoredCompactions(
+      [user, reply, toolOne, toolTwo, after],
+      [
+        { role: 'user', row_id: 1, content: 'First prompt' },
+        { role: 'assistant', row_id: 2, content: 'First reply' },
+        compaction,
+        { role: 'assistant', row_id: 4, content: '', tool_calls: [{ id: 'c2' }, { id: 'c3' }] },
+        { role: 'tool', row_id: 5, tool_call_id: 'c2', content: 'ok' },
+        { role: 'tool', row_id: 6, tool_call_id: 'c3', content: 'data' },
+        { role: 'assistant', row_id: 7, content: 'Done' },
+      ],
+    )
+
+    expect(merged).toEqual([user, reply, compaction, toolOne, toolTwo, after])
+  })
+
+  test('matches repeated tool_call_id values across turns in chronological order', () => {
+    const user = { role: 'user', row_id: 1, text: 'Run repeatedly' }
+    const firstTool = { role: 'tool', tool_call_id: 'dup', text: 'first result' }
+    const secondTool = { role: 'tool', tool_call_id: 'dup', text: 'second result' }
+    const thirdTool = { role: 'tool', tool_call_id: 'dup', text: 'third result' }
+    const firstCompaction = { role: 'system', row_kind: 'compaction', row_id: 3, content: 'Between 1 and 2' }
+    const secondCompaction = { role: 'system', row_kind: 'compaction', row_id: 5, content: 'Between 2 and 3' }
+    const trailingCompaction = { role: 'system', row_kind: 'compaction', row_id: 7, content: 'After 3' }
+
+    const merged = history.insertStoredCompactions(
+      [user, firstTool, secondTool, thirdTool],
+      [
+        { role: 'user', row_id: 1, content: 'Run repeatedly' },
+        { role: 'tool', row_id: 2, tool_call_id: 'dup', content: 'first result' },
+        firstCompaction,
+        { role: 'tool', tool_call_id: 'dup', content: 'second result' },
+        secondCompaction,
+        { role: 'tool', row_id: 6, tool_call_id: 'dup', content: 'third result' },
+        trailingCompaction,
+      ],
+    )
+
+    expect(merged).toEqual([
+      user, firstTool, firstCompaction, secondTool, secondCompaction, thirdTool, trailingCompaction,
+    ])
+  })
+
+  test('deduplicates existing compaction rows by row_id while inserting new ones', () => {
+    const userOne = { role: 'user', row_id: 1, text: 'One' }
+    const existingCompaction = { role: 'system', row_kind: 'compaction', row_id: 2, text: 'Existing' }
+    const newCompaction = { role: 'system', row_kind: 'compaction', row_id: 3, text: 'New' }
+    const userTwo = { role: 'user', row_id: 4, text: 'Two' }
+    const messages = [userOne, existingCompaction, userTwo]
+
+    expect(history.insertStoredCompactions(messages, [
+      { role: 'user', row_id: 1 },
+      { role: 'system', row_kind: 'compaction', row_id: 2, content: 'Existing' },
+      { role: 'user', row_id: 4 },
+    ])).toBe(messages)
+
+    expect(history.insertStoredCompactions(messages, [
+      { role: 'user', row_id: 1 },
+      { role: 'system', row_kind: 'compaction', row_id: 2, content: 'Existing' },
+      newCompaction,
+      { role: 'user', row_id: 4 },
+    ])).toEqual([userOne, existingCompaction, newCompaction, userTwo])
+  })
+
+  test('preserves consecutive compactions and appends when insertion slots collide', () => {
+    const userOne = { role: 'user', row_id: 1, text: 'First' }
+    const userTwo = { role: 'user', row_id: 2, text: 'Second' }
+    const c1 = { role: 'system', row_kind: 'compaction', row_id: 10, text: 'Compaction 1' }
+    const c2 = { role: 'system', row_kind: 'compaction', row_id: 11, text: 'Compaction 2' }
+
+    expect(history.insertStoredCompactions(
+      [userOne, userTwo],
+      [{ role: 'user', row_id: 1 }, c1, c2, { role: 'user', row_id: 2 }],
+    )).toEqual([userOne, c1, c2, userTwo])
+
+    expect(history.insertStoredCompactions(
+      [userOne, userTwo],
+      [c1, { role: 'user', row_id: 2 }, { role: 'user', row_id: 1 }, c2],
+    )).toEqual([userOne, c1, c2, userTwo])
+
+    expect(history.insertStoredCompactions(
+      [userOne],
+      [c1, { role: 'user', row_id: 1 }, c2, { role: 'user', row_id: 1 }],
+    )).toEqual([c1, c2, userOne])
   })
 })
 

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { AgentEvent, AgentEventMeta, BackendHost, ImageRef } from '../../src/contracts/dsh-tui.js'
+import { GatewayAttachError } from '../../src/hermes/rpc-types.js'
 import { createHermesGatewayClient } from '../../src/hermes/ws-client.js'
 import { memoryHermesSessionPrefs } from '../../src/prefs.js'
 import { openHermesSession } from '../../src/session/session.js'
@@ -834,9 +835,380 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
     await session.dispose()
     await client.close()
   })
+
+  test('clears active auto-compaction on idle resnapshot (no open turn) and on permanent disconnect', async () => {
+    // 1. Idle resnapshot (`running: false`, step === 0)
+    {
+      const { gateway, client, lease } = makeHarness({ canonical: true, replayEpoch: 'ep-1' })
+      installDefaultCreateHandler(gateway)
+      gateway.onRpc('session.events.since', () => ({
+        events: [],
+        latest_seq: 10,
+        truncated: true,
+        snapshot_required: true,
+        count: 0,
+        epoch: 'ep-2',
+        replay_epoch: 'ep-2',
+        open_requests: [],
+      }))
+      gateway.onRpc('session.resume', () => ({
+        session_id: 'live-sess-1',
+        stored_session_id: 'stored-sess-1',
+        subscription_id: 'sub-2',
+        authority_epoch: 2,
+        replay_epoch: 'ep-2',
+        last_sequence: 10,
+        execution_generation: 2,
+        running: false,
+        info: { cwd: '/workspace/app', model: 'claude-sonnet-4', running: false },
+      }))
+      gateway.onRpc('approval.pending', () => ({ approvals: [] }))
+      gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+
+      const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+      const events: AgentEvent[] = []
+      session.subscribe(batch => events.push(...batch))
+
+      try {
+        gateway.pushEvent({
+          type: 'status.update',
+          session_id: 'live-sess-1',
+          seq: 1,
+          payload: { kind: 'compacting' },
+        })
+        await waitFor(() => events.some(e => e.type === 'compaction.start'))
+
+        gateway.replayEpoch = 'ep-2'
+        gateway.authorityEpoch = 2
+        gateway.dropCurrentConnection(1006, 'gateway restarted during idle compaction')
+
+        await waitFor(() => events.some(e => e.type === 'compaction.end'))
+        expect(events.filter(e => e.type === 'compaction.end')).toMatchObject([{ type: 'compaction.end', ok: false }])
+        expect(events.some(e => e.type === 'turn.end')).toBe(false)
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    }
+
+    // 2. Permanent disconnect while auto-compacting with no open turn
+    {
+      const { gateway, client, lease } = makeHarness({ canonical: true })
+      installDefaultCreateHandler(gateway)
+
+      const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+      const events: AgentEvent[] = []
+      session.subscribe(batch => events.push(...batch))
+
+      try {
+        gateway.pushEvent({
+          type: 'status.update',
+          session_id: 'live-sess-1',
+          seq: 1,
+          payload: { kind: 'compacting' },
+        })
+        await waitFor(() => events.some(e => e.type === 'compaction.start'))
+
+        gateway.nextAttachError = new GatewayAttachError('Gateway permanently unavailable', { recoverable: false })
+        gateway.dropCurrentConnection(1006, 'fatal disconnect')
+
+        await waitFor(() => events.some(e => e.type === 'compaction.end'))
+        expect(events.filter(e => e.type === 'compaction.end')).toMatchObject([{ type: 'compaction.end', ok: false }])
+        expect(events.some(e => e.type === 'turn.end')).toBe(false)
+        expect(events.some(e => e.type === 'notice' && e.level === 'error')).toBe(true)
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    }
+  })
 })
 
 describe('openHermesSession — Phase 3 capabilities & history integration', () => {
+  test('restores stored compaction checkpoints between resume messages across transcript pages', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const before = { role: 'user', row_id: 8, text: 'Before compaction' }
+    const after = { role: 'user', row_id: 12, text: 'After compaction' }
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1', stored_session_id: 'stored-resume-1', subscription_id: 'sub-r1',
+      display_messages: [before, after, { role: 'assistant', text: 'Latest snapshot reply' }],
+    }))
+    gateway.onRpc('session.transcript', params => {
+      expect(params.session_id).toBe('stored-resume-1')
+      expect(params.order).toBe('latest')
+      return params.cursor === 'older'
+        ? { rows: [before, { role: 'system', row_kind: 'compaction', row_id: 12,
+          text: 'Stored summary', compacted_messages: 8 }], next_cursor: null }
+        : { rows: [after], next_cursor: 'older', reset: true }
+    })
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      const events = await session.history()
+      const messages = events.filter(event => event.type === 'user.message' || event.type === 'assistant.message')
+      expect(messages).toMatchObject([
+        { type: 'user.message', text: 'Before compaction', anchor: 'hermes-row-8' },
+        { type: 'user.message', source: 'compaction', text: 'Stored summary', compactPreview: '8 messages compacted' },
+        { type: 'user.message', text: 'After compaction', anchor: 'hermes-row-12' },
+        { type: 'assistant.message', blocks: [{ type: 'text', text: 'Latest snapshot reply' }] },
+      ])
+      expect(new Set(messages.map(event => event.anchor)).size).toBe(messages.length)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('sequences live messages after the restored compaction history', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const message = { role: 'user', row_id: 12, text: 'Snapshot message' }
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1', stored_session_id: 'stored-resume-1', subscription_id: 'sub-r1',
+      display_messages: [message],
+    }))
+    gateway.onRpc('session.transcript', () => {
+      gateway.pushEvent({ type: 'message.start', session_id: 'live-resume-1', payload: {} })
+      gateway.pushEvent({ type: 'message.complete', session_id: 'live-resume-1', payload: { text: 'Live reply' } })
+      return { rows: [{ role: 'system', row_kind: 'compaction', text: 'Stored summary' }, message] }
+    })
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      const history = await session.history()
+      const events: AgentEvent[] = []
+      session.subscribe(batch => events.push(...batch))
+      await waitFor(() => events.some(event => event.type === 'assistant.message'))
+      const lastUser = history.findLast(event => event.type === 'user.message')!
+      const liveReply = events.find(event => event.type === 'assistant.message')!
+      expect(liveReply.seq).toBeGreaterThan(lastUser.seq)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('keeps resume history when the stored transcript fails after returning a page', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const message = { role: 'user', row_id: 12, text: 'Snapshot message' }
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1', stored_session_id: 'stored-resume-1', subscription_id: 'sub-r1',
+      display_messages: [message],
+    }))
+    gateway.onRpc('session.transcript', params => {
+      if (params.cursor) throw new Error('Transcript page unavailable')
+      return { rows: [{ role: 'system', row_kind: 'compaction', text: 'Partial result' }, message], next_cursor: 'older' }
+    })
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      expect((await session.history()).filter(event => event.type === 'user.message')).toMatchObject([
+        { source: 'user', text: 'Snapshot message' },
+      ])
+      expect(gateway.rpcCalls.filter(call => call.method === 'session.transcript')).toHaveLength(2)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('resolves session.history() before delivering live events when subscribe() is called first', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const message = { role: 'user', row_id: 12, text: 'Snapshot message' }
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1', stored_session_id: 'stored-resume-1', subscription_id: 'sub-r1',
+      display_messages: [message],
+    }))
+    gateway.onRpc('session.transcript', () => {
+      gateway.pushEvent({ type: 'message.start', session_id: 'live-resume-1', payload: {} })
+      gateway.pushEvent({ type: 'message.complete', session_id: 'live-resume-1', payload: { text: 'Live reply' } })
+      return { rows: [{ role: 'system', row_kind: 'compaction', text: 'Stored summary' }, message] }
+    })
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      const order: string[] = []
+      const liveEvents: AgentEvent[] = []
+      session.subscribe(batch => {
+        for (const event of batch) {
+          liveEvents.push(event)
+          if (event.type === 'assistant.message') order.push('live')
+        }
+      })
+      await waitFor(() => liveEvents.some(event => event.type === 'session.ready'))
+
+      const history = await session.history()
+      order.push('history')
+      expect(order).toEqual(['history'])
+
+      await waitFor(() => order.includes('live'))
+      expect(order).toEqual(['history', 'live'])
+
+      const historyMaxSeq = Math.max(
+        ...history.flatMap(event => ('seq' in event && typeof event.seq === 'number' ? [event.seq] : [])),
+      )
+      const liveReply = liveEvents.find(event => event.type === 'assistant.message')!
+      expect(liveReply.seq).toBeGreaterThan(historyMaxSeq)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('discards earlier pages when session.transcript returns reset: true on a non-first page', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const before = { role: 'user', row_id: 8, text: 'Before compaction' }
+    const after = { role: 'user', row_id: 12, text: 'After compaction' }
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1', stored_session_id: 'stored-resume-1', subscription_id: 'sub-r1',
+      display_messages: [before, after, { role: 'assistant', text: 'Latest snapshot reply' }],
+    }))
+    gateway.onRpc('session.transcript', params => {
+      if (!params.cursor) {
+        return {
+          rows: [
+            { role: 'system', row_kind: 'compaction', row_id: 99, text: 'Stale summary', compacted_messages: 99 },
+            { role: 'user', row_id: 100, text: 'Stale row' },
+          ],
+          next_cursor: 'page-2',
+        }
+      }
+      if (params.cursor === 'page-2') {
+        return { rows: [after], next_cursor: 'page-3', reset: true }
+      }
+      return {
+        rows: [before, { role: 'system', row_kind: 'compaction', row_id: 12, text: 'Fresh summary', compacted_messages: 4 }],
+        next_cursor: null,
+      }
+    })
+    gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      const events = await session.history()
+      const messages = events.filter(event => event.type === 'user.message' || event.type === 'assistant.message')
+      expect(messages).toMatchObject([
+        { type: 'user.message', text: 'Before compaction', anchor: 'hermes-row-8' },
+        { type: 'user.message', source: 'compaction', text: 'Fresh summary', compactPreview: '4 messages compacted' },
+        { type: 'user.message', text: 'After compaction', anchor: 'hermes-row-12' },
+        { type: 'assistant.message', blocks: [{ type: 'text', text: 'Latest snapshot reply' }] },
+      ])
+      expect(messages.some(event => event.type === 'user.message' && event.text === 'Stale summary')).toBe(false)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  for (const failure of ['page-limit', 'malformed-rows'] as const) {
+    test(`falls back to resume snapshot history when session.transcript hits ${failure}`, async () => {
+      const { gateway, client, lease } = makeHarness({ canonical: true })
+      const message = { role: 'user', row_id: 12, text: 'Snapshot message' }
+      gateway.onRpc('session.resume', () => ({
+        session_id: 'live-resume-1', stored_session_id: 'stored-resume-1', subscription_id: 'sub-r1',
+        display_messages: [message],
+      }))
+      let pageCount = 0
+      gateway.onRpc('session.transcript', () => {
+        pageCount += 1
+        if (failure === 'malformed-rows') return { rows: null, next_cursor: null }
+        return {
+          rows: [{ role: 'system', row_kind: 'compaction', text: `Page ${pageCount}` }],
+          next_cursor: `cursor-${pageCount}`,
+        }
+      })
+      gateway.onRpc('subagent.list', () => ({ subagents: [] }))
+      gateway.onRpc('session.detach', () => ({ detached: true }))
+
+      const session = await openHermesSession(
+        { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+      )
+      try {
+        const history = await session.history()
+        expect(history.filter(event => event.type === 'user.message')).toMatchObject([
+          { source: 'user', text: 'Snapshot message' },
+        ])
+        expect(gateway.rpcCalls.filter(call => call.method === 'session.transcript')).toHaveLength(
+          failure === 'page-limit' ? 40 : 1,
+        )
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    })
+  }
+
+  test('holds live events during async session.history RPC when display_messages is absent', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: false })
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1',
+      stored_session_id: 'stored-resume-1',
+      running: false,
+      message_count: 2,
+      info: { cwd: '/workspace/app', model: 'gpt-5' },
+    }))
+    gateway.onRpc('session.history', () => {
+      gateway.pushEvent({ type: 'message.start', session_id: 'live-resume-1', payload: {} })
+      gateway.pushEvent({ type: 'message.complete', session_id: 'live-resume-1', payload: { text: 'Live after history' } })
+      return {
+        count: 2,
+        messages: [
+          { role: 'user', text: 'Earlier question' },
+          { role: 'assistant', text: 'Earlier answer' },
+        ],
+      }
+    })
+
+    const session = await openHermesSession(
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+    )
+    try {
+      const order: string[] = []
+      const liveEvents: AgentEvent[] = []
+      session.subscribe(batch => {
+        for (const event of batch) {
+          liveEvents.push(event)
+          if (event.type === 'assistant.message') order.push('live')
+        }
+      })
+      await waitFor(() => liveEvents.some(event => event.type === 'session.ready'))
+
+      const history = await session.history()
+      order.push('history')
+      expect(order).toEqual(['history'])
+
+      await waitFor(() => order.includes('live'))
+      expect(order).toEqual(['history', 'live'])
+
+      const historyMaxSeq = Math.max(
+        ...history.flatMap(event => ('seq' in event && typeof event.seq === 'number' ? [event.seq] : [])),
+      )
+      const liveReply = liveEvents.find(event => event.type === 'assistant.message')!
+      expect(liveReply.seq).toBeGreaterThan(historyMaxSeq)
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
   test('restores tool outputs on the resume display timeline', async () => {
     const { gateway, client, lease } = makeHarness({ canonical: true })
     const readText = '1|First line\n2|Second line'

@@ -188,6 +188,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
   let provider = options.initialProvider
   let effort = options.initialEffort
   let lastStatus: SessionStatus | undefined
+  let autoCompacting = false
 
   const nextSeq = () => ++seq
 
@@ -293,10 +294,18 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
     resetStreaming()
   }
 
+  function endAutoCompaction(events: AgentEvent[], ok: boolean, time: number): void {
+    if (!autoCompacting) return
+    autoCompacting = false
+    events.push({ type: 'compaction.end', ok, time })
+  }
+
   function forceCloseTurn(reason: TurnEndReason): readonly AgentEvent[] {
-    if (step === 0) return NO_EVENTS
+    if (step === 0 && !autoCompacting) return NO_EVENTS
     const events: AgentEvent[] = []
     const time = now()
+    endAutoCompaction(events, false, time)
+    if (step === 0) return events
     if (attempt !== undefined) {
       const blocks = assistantBlocks(attempt.streamedReasoning, attempt.streamedText)
       if (reason.kind === 'completed' && blocks.length > 0) {
@@ -461,6 +470,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
       case 'message.complete': {
         const message = payload as MessageCompletePayload
         const time = now()
+        endAutoCompaction(events, false, time)
         const reason = endReason(message)
         const text = typeof message.text === 'string' ? message.text : attempt?.streamedText ?? ''
         const reasoning = typeof message.reasoning === 'string' && message.reasoning !== ''
@@ -488,7 +498,20 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         return batch('sync')
       }
       case 'status.update': {
-        const status = readStatus(payload as StatusUpdatePayload)
+        const update = payload as StatusUpdatePayload
+        if (update.kind === 'compacting') {
+          if (autoCompacting) return batch('none')
+          autoCompacting = true
+          events.push({ type: 'compaction.start', trigger: 'auto', cancellable: false, time: now() })
+          return batch('sync')
+        }
+        if (update.kind === 'compacted') {
+          if (!autoCompacting) return batch('none')
+          // Hermes also sends this edge when a compaction is abandoned.
+          endAutoCompaction(events, true, now())
+          return batch('sync')
+        }
+        const status = readStatus(update)
         if (status !== undefined) setStatus(events, status)
         return batch(events.length > 0 ? 'sync' : 'none')
       }

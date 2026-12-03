@@ -163,6 +163,52 @@ describe('Hermes event translator', () => {
     expect(send('status.update', { kind: 'heartbeat', text: 'still connected' })).toEqual(noBatch)
   })
 
+  test('brackets automatic compaction once despite repeated gateway status updates', () => {
+    const { send } = setup()
+    expect(send('status.update', { kind: 'compacted', text: 'Complete' })).toEqual(noBatch)
+    expect(send('status.update', { kind: 'compacting', text: 'Compacting context' })).toEqual(batch('sync',
+      { type: 'compaction.start', trigger: 'auto', cancellable: false, time: TIME },
+    ))
+    expect(send('status.update', { kind: 'compacting', text: 'Still compacting' })).toEqual(noBatch)
+    expect(send('status.update', { kind: 'compacted', text: 'Complete' })).toEqual(batch('sync',
+      { type: 'compaction.end', ok: true, time: TIME },
+    ))
+    expect(send('status.update', { kind: 'compacted', text: 'Complete' })).toEqual(noBatch)
+  })
+
+  test('clears automatic compaction when the turn ends without a completion status', () => {
+    const { send } = setup()
+    send('message.start')
+    send('status.update', { kind: 'compacting', text: 'Compacting context' })
+    expect(send('message.complete', { status: 'interrupted' }).events).toContainEqual({
+      type: 'compaction.end', ok: false, time: TIME,
+    })
+    expect(send('status.update', { kind: 'compacted', text: 'Late completion' })).toEqual(noBatch)
+  })
+
+  test('clears automatic compaction in forceCloseTurn when no turn is open', () => {
+    const { send, translator } = setup()
+    send('status.update', { kind: 'compacting', text: 'Compacting context' })
+    expect(translator.forceCloseTurn({ kind: 'completed' })).toEqual([
+      { type: 'compaction.end', ok: false, time: TIME },
+    ])
+    expect(translator.forceCloseTurn({ kind: 'completed' })).toBe(NO_EVENTS)
+    expect(send('status.update', { kind: 'compacted', text: 'Late' })).toEqual(noBatch)
+  })
+
+  test('clears automatic compaction before closing an open turn in forceCloseTurn', () => {
+    const { send, translator } = setup()
+    const reason = { kind: 'error', message: 'disconnected' } as const
+    send('message.start')
+    send('status.update', { kind: 'compacting' })
+    expect(translator.forceCloseTurn(reason)).toEqual([
+      { type: 'compaction.end', ok: false, time: TIME },
+      { type: 'step.end', ...stepOne },
+      { type: 'turn.end', turn: 1, reason, time: TIME },
+      idle,
+    ])
+  })
+
   test('localizes reclaim warnings', () => {
     expect(setup().send('session.reclaimed')).toEqual(batch('sync', { type: 'notice', level: 'warning', text: 'Hermes reclaimed this session. Resume it to continue.' }))
     expect(setup({ locale: () => 'zh' }).send('session.reclaimed')).toEqual(batch('sync', { type: 'notice', level: 'warning', text: 'Hermes 已回收此会话。请恢复会话以继续。' }))

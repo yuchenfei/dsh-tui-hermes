@@ -81,6 +81,70 @@ function messageText({ text, content }: Pick<TranscriptMessage, 'text' | 'conten
   return parts.join('\n')
 }
 
+function toolCallId(row: TranscriptMessage): string | undefined {
+  return (row.role === 'tool' || row.display_kind === 'tool')
+    && typeof row.tool_call_id === 'string'
+    && row.tool_call_id !== ''
+    ? row.tool_call_id
+    : undefined
+}
+
+export function insertStoredCompactions(
+  messages: readonly TranscriptMessage[],
+  stored: readonly TranscriptMessage[],
+): readonly TranscriptMessage[] {
+  const indexes = new Map<number, number>()
+  const toolIndexes = new Map<string, number[]>()
+  const existing = new Set<number>()
+  messages.forEach((message, index) => {
+    if (message.row_kind === 'compaction') {
+      if (message.row_id != null) existing.add(message.row_id)
+      return
+    }
+    if (message.row_id != null) {
+      indexes.set(message.row_id, index)
+      return
+    }
+    const callId = toolCallId(message)
+    if (callId === undefined) return
+    const queue = toolIndexes.get(callId)
+    if (queue) queue.push(index)
+    else toolIndexes.set(callId, [index])
+  })
+
+  const insertions = new Map<number, TranscriptMessage[]>()
+  function insertAt(pos: number, rows: TranscriptMessage[]): void {
+    const bucket = insertions.get(pos)
+    if (bucket) bucket.push(...rows)
+    else insertions.set(pos, rows)
+  }
+
+  let pending: TranscriptMessage[] = []
+  let lastMatch: number | undefined
+  for (const row of stored) {
+    if (row.row_kind === 'compaction') {
+      if (row.row_id == null || !existing.has(row.row_id)) pending.push(row)
+      continue
+    }
+    let index = row.row_id == null ? undefined : indexes.get(row.row_id)
+    if (index === undefined) {
+      const callId = toolCallId(row)
+      if (callId !== undefined) index = toolIndexes.get(callId)?.shift()
+    }
+    if (index === undefined) continue
+    if (pending.length > 0) {
+      insertAt(index, pending)
+      pending = []
+    }
+    lastMatch = index
+  }
+  // The gateway can surface a handoff whose carrier has no display row.
+  if (lastMatch !== undefined && pending.length > 0) insertAt(lastMatch + 1, pending)
+  if (insertions.size === 0) return messages
+  const merged = messages.flatMap((message, index) => [...(insertions.get(index) ?? []), message])
+  return merged.concat(insertions.get(messages.length) ?? [])
+}
+
 export function translateHermesHistory(
   messages: readonly TranscriptMessage[],
   options?: {
@@ -226,7 +290,9 @@ export function translateHermesHistory(
     if (!isCompaction && (role === 'system' || (!isTool && role !== 'user' && role !== 'assistant'))) return
 
     const stableRowId = typeof rowId === 'number' && Number.isInteger(rowId) && rowId > 0 ? rowId : undefined
-    const anchor = stableRowId === undefined ? `hermes-msg-${index}` : `hermes-row-${stableRowId}`
+    const anchor = isCompaction
+      ? `hermes-compaction-${stableRowId ?? `index-${index}`}`
+      : stableRowId === undefined ? `hermes-msg-${index}` : `hermes-row-${stableRowId}`
     const time = typeof timestamp !== 'number' || !Number.isFinite(timestamp) ? now()
       : timestamp < 1e12 ? Math.round(timestamp * 1000) : timestamp
     const text = messageText(message)

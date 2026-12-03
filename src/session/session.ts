@@ -35,6 +35,7 @@ import { acquireHermesGateway, type AcquireGatewayOptions, type GatewayLease } f
 import { createSessionReplayTracker } from '../hermes/replay.js'
 import {
   extractMutationFence,
+  isMethodNotFoundError,
   isNotFoundError,
   isUndeliveredCorrectionRefusal,
   type ApprovalCancelledPayload,
@@ -64,18 +65,20 @@ import {
   type SessionLiveInfo,
   type SessionMutateResult,
   type SessionSteerResult,
+  type StoredTranscriptResult,
   type TranscriptMessage,
 } from '../hermes/rpc-types.js'
 import type { HermesGatewayClient } from '../hermes/ws-client.js'
 import { createHermesSessionPrefs } from '../prefs.js'
 import { createHermesCapabilities } from './capabilities.js'
 import { createHermesEventTranslator } from './event-translator.js'
-import { createHermesTranscriptPager, translateHermesHistory } from './history-translator.js'
+import { createHermesTranscriptPager, insertStoredCompactions, translateHermesHistory } from './history-translator.js'
 import { createHermesPermissionBridge } from './permissions.js'
 import { createHermesQuestionBridge } from './questions.js'
 
 const HERMES_BACKEND_ID = 'hermes'
 const DETACH_TIMEOUT_MS = 3_000
+const MAX_TRANSCRIPT_PAGES = 40
 
 type LiveSessionStatus = 'idle' | 'running' | 'requires-action' | 'disposed'
 
@@ -300,7 +303,12 @@ export async function openHermesSession(
   let disposePromise: Promise<void> | undefined
   let recoveryFlight: Promise<void> | null = null
   let flushingBacklog = false
-  let historyLoaded = false
+  let historyLoad: Promise<readonly AgentEvent[]> | undefined
+  let heldHistoryEvents: Array<{
+    envelope: GatewayEventEnvelope
+    skipReplayObserve: boolean
+    bufferedDuringSubmission: boolean
+  }> | undefined
   let anchorToRowId: ReadonlyMap<string, number> = new Map()
   let anchorToCount: ReadonlyMap<string, number> = new Map()
 
@@ -621,6 +629,14 @@ export async function openHermesSession(
   ): void => {
     if (disposing) return
     if (!matchesSession(envelope.session_id)) return
+    if (heldHistoryEvents) {
+      heldHistoryEvents.push({
+        envelope,
+        skipReplayObserve,
+        bufferedDuringSubmission: bufferedDuringSubmission || submissionsInFlight > 0,
+      })
+      return
+    }
     if (submissionsInFlight > 0) {
       heldSubmissionEvents.push({ envelope, skipReplayObserve })
       return
@@ -801,7 +817,7 @@ export async function openHermesSession(
       const infoEvents = translator.syncInfo(fresh.info)
       if (infoEvents.length > 0) emit(infoEvents, 'sync')
 
-      if (!baseRunning && translator.isTurnOpen()) {
+      if (!baseRunning) {
         const closedEvents = translator.forceCloseTurn({ kind: 'completed' })
         if (closedEvents.length > 0) emit(closedEvents, 'sync')
       }
@@ -822,13 +838,11 @@ export async function openHermesSession(
     } catch (error) {
       if (disposing) return
       safeDebug(host, `hermes: resnapshot failed: ${error instanceof Error ? error.message : String(error)}`)
-      if (translator.isTurnOpen()) {
-        const closed = translator.forceCloseTurn({
-          kind: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        })
-        if (closed.length > 0) emit(closed, 'sync')
-      }
+      const closed = translator.forceCloseTurn({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      })
+      if (closed.length > 0) emit(closed, 'sync')
       baseRunning = false
       syncDerivedStatus()
     }
@@ -910,10 +924,8 @@ export async function openHermesSession(
   const offDisconnected = client.onDisconnected(({ permanent, error }) => {
     if (disposing) return
     if (permanent) {
-      if (translator.isTurnOpen()) {
-        const closed = translator.forceCloseTurn({ kind: 'error', message: error.message })
-        if (closed.length > 0) emit(closed, 'sync')
-      }
+      const closed = translator.forceCloseTurn({ kind: 'error', message: error.message })
+      if (closed.length > 0) emit(closed, 'sync')
       if (trackedQueue.size > 0) {
         const dropped = [...trackedQueue.keys()]
         trackedQueue.clear()
@@ -972,6 +984,16 @@ export async function openHermesSession(
       submissionsInFlight -= 1
       while (submissionsInFlight === 0 && heldSubmissionEvents.length > 0) {
         const held = heldSubmissionEvents.shift()!
+        if (disposing) {
+          heldSubmissionEvents.length = 0
+          break
+        }
+        if (recoveryFlight !== null && !held.skipReplayObserve) {
+          if (matchesSession(held.envelope.session_id) && held.envelope.type !== 'gateway.ready') {
+            heldRecoveryEvents.push(held.envelope)
+          }
+          continue
+        }
         try {
           processEvent(held.envelope, held.skipReplayObserve, true)
         } catch (error) {
@@ -1032,6 +1054,59 @@ export async function openHermesSession(
     native: {},
   }
 
+  const hasInitialHistory = target.kind === 'resume'
+    || initialSnapshotMessages !== undefined
+    || (typeof snapshot.message_count === 'number' && snapshot.message_count > 0)
+
+  async function loadHistory(): Promise<readonly AgentEvent[]> {
+    let messages = initialSnapshotMessages
+    if (!hasInitialHistory) return []
+
+    if (!snapshotDisplayMessages) {
+      try {
+        const result = await client.request<SessionHistoryResult>('session.history', { session_id: sessionId })
+        if (Array.isArray(result?.messages) && result.messages.length > 0) messages = result.messages
+      } catch (error) {
+        safeDebug(host, `hermes: session.history fallback to snapshot: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    if (client.isCanonical && target.kind === 'resume' && !disposing) {
+      try {
+        const pages: (readonly TranscriptMessage[])[] = []
+        const seen = new Set<string>()
+        let cursor: string | null | undefined
+        let fetchedPages = 0
+        do {
+          fetchedPages += 1
+          if (fetchedPages > MAX_TRANSCRIPT_PAGES) throw new Error('Transcript exceeded page limit')
+          const page: StoredTranscriptResult = await client.request('session.transcript', {
+            session_id: storedSessionId, order: 'latest', limit: 500,
+            ...(cursor ? { cursor } : {}),
+          })
+          if (disposing) return []
+          if (!Array.isArray(page?.rows)) throw new Error('Invalid transcript page')
+          if (cursor && page.reset) pages.length = 0
+          pages.push(page.rows)
+          cursor = page.next_cursor
+          if (cursor && seen.has(cursor)) throw new Error('Repeated transcript cursor')
+          if (cursor) seen.add(cursor)
+        } while (cursor)
+        const stored = pages.reverse().flat()
+        messages = messages === undefined ? stored : insertStoredCompactions(messages, stored)
+      } catch (error) {
+        if (!isMethodNotFoundError(error)) {
+          safeDebug(host, `hermes: session.transcript fallback to resume history: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+
+    if (disposing) return []
+    return messages !== undefined && messages !== initialSnapshotMessages
+      ? applyTranslatedHistory(messages, snapshotRawMessages)
+      : transcriptPager.initialSlice()
+  }
+
   const session: AgentSession = {
     ref: { backendId: HERMES_BACKEND_ID, sessionId: storedSessionId },
     cwd,
@@ -1040,36 +1115,38 @@ export async function openHermesSession(
     },
     capabilities,
 
-    async history(): Promise<readonly AgentEvent[]> {
-      if (disposing || status === 'disposed') return []
-      if (historyLoaded) return transcriptPager.initialSlice()
-      historyLoaded = true
-
-      const hasInitialHistory = (
-        target.kind === 'resume'
-        || (typeof snapshot.message_count === 'number' && snapshot.message_count > 0)
-        || initialSnapshotMessages !== undefined
-      )
-      if (!hasInitialHistory) {
-        return []
-      }
-
-      if (snapshotDisplayMessages) {
-        return transcriptPager.initialSlice()
-      }
-
-      try {
-        const res = await client.request<SessionHistoryResult>('session.history', { session_id: sessionId })
-        if (disposing) return []
-        const messages = Array.isArray(res?.messages) ? res.messages : []
-        if (messages.length > 0 || initialSnapshotMessages === undefined) {
-          return applyTranslatedHistory(messages, snapshotRawMessages)
+    history(): Promise<readonly AgentEvent[]> {
+      if (disposing || status === 'disposed') return Promise.resolve([])
+      if (historyLoad === undefined) {
+        const needsAsyncHistory = hasInitialHistory
+          && (!snapshotDisplayMessages || (client.isCanonical && target.kind === 'resume'))
+        if (needsAsyncHistory) heldHistoryEvents = []
+        const load = loadHistory()
+        historyLoad = load
+        const drainHeldHistory = (): void => {
+          const held = heldHistoryEvents
+          heldHistoryEvents = undefined
+          if (disposing || !held || held.length === 0) return
+          for (const { envelope, skipReplayObserve, bufferedDuringSubmission } of held) {
+            if (recoveryFlight !== null && !skipReplayObserve) {
+              if (matchesSession(envelope.session_id) && envelope.type !== 'gateway.ready') {
+                heldRecoveryEvents.push(envelope)
+              }
+              continue
+            }
+            try {
+              processEvent(envelope, skipReplayObserve, bufferedDuringSubmission)
+            } catch (error) {
+              safeDebug(host, `hermes: event buffered during history failed (${envelope.type}): ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
         }
-      } catch (error) {
-        safeDebug(host, `hermes: session.history fallback to snapshot: ${error instanceof Error ? error.message : String(error)}`)
+        void load.then(
+          () => { queueMicrotask(drainHeldHistory) },
+          () => { queueMicrotask(drainHeldHistory) },
+        )
       }
-
-      return transcriptPager.initialSlice()
+      return historyLoad
     },
 
     subscribe(listener: EventListener): () => void {
@@ -1320,6 +1397,7 @@ export async function openHermesSession(
         emit([{ type: 'session.status', status: 'disposed' }], 'none')
         listeners.clear()
         backlog.length = 0
+        heldHistoryEvents = undefined
         heldRecoveryEvents.length = 0
         heldSubmissionEvents.length = 0
       })()
