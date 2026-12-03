@@ -39,7 +39,7 @@
 ### Phase 4 — 三层验证与发布收敛
 - [x] Layer 1：完整离线 `bun test` 套件通过（320 pass / 0 fail / 1205 assertions）
 - [x] Layer 2：`bun run verify:admission` + Node ≥ 24.9.0 零副作用/零依赖检查通过
-- [x] Layer 3：真实 TTY + 本地 Hermes Gateway 8 项冒烟清单全部通过（见 `docs/implementation-plan.md` §5 Phase 4）
+- [x] Layer 3：真实 TTY + 本地 Hermes Gateway 8 项冒烟清单全部通过（见 [`plans/v0.1-bootstrap.md`](plans/v0.1-bootstrap.md) Phase 4）
 
 ---
 
@@ -92,3 +92,15 @@
   - `src/session/session.ts`：在 `submit()` 入口用 `genId()` 统一归一化缺失/空白 `clientMessageId`，使 `prompt.submit` `input_id`、`user.message`、`trackedQueue` 与 `CancelReceipt` 始终一致。
 - **独立审查与发布收敛**：完善 `README.md`（安装、使用、15 项能力与验证命令）；经本地 `agy --mode plan --effort high` 独立审查（0 Blocker / 1 Major / 3 Minor / 2 Suggestion），修复全部确认项并补齐 `client.capabilities` 与空白 `clientMessageId` 单测。
 - **最终门禁全绿**：`bun run check`（`typecheck`、`dist/backend.js` 200.1 KB 纯 Node ESM 门禁、`bun test` 320 pass / 0 fail / 1205 assertions）与 `bun run verify:admission` 全绿。
+
+### Post-Phase 4（v0.1 收尾回归修复）
+- **Terminal 卡片**：canonical `tool.complete` 的 `is_error` 不再让带退出码的 `terminal` 结果落入通用错误文本；区分审批挂起、拒绝、执行器故障与实际命令退出；`execute_code` 保留部分输出，末尾已有的超时提示和 traceback 末行只展示一次。
+- **输入与回答的消息顺序**：同一批 WebSocket 帧中的 `message.start` / `session.info` 先于 `prompt.submit` 返回处理，导致首轮问题滞留队列。`session.ts` 现在在提交期间暂存会话事件，登记输入后按原顺序处理（`turn` / `followup` / `now` / `steer`）。
+- **WebFetch 错误卡片**：支持解析与工具名匹配的 `<untrusted_tool_result>` 包装（仅用于展示）；逐页展示结构化错误，整批失败映射为错误卡片，混合批次保留成功正文；实时与历史共用同一路径。
+- **事件暂存加固（审查后）**：
+  - 暂存时长由 `client.request()` 的 120s RPC 超时约束，超时/拒绝均在 `finally` 释放暂存事件。
+  - 回放逐条捕获异常并 `safeDebug` 记录，不覆盖提交结果或原始 RPC 错误。
+  - 区分提交期间暂存的旧快照与新快照：旧快照须观察到入队或 started 才认领；新快照及恢复快照可清理缺失条目，避免 canonical 队列残留。
+- **自动压缩**：将 Hermes `status.update` 的 `compacting` / `compacted` 转成 dsh-TUI 的压缩状态事件，忽略重复心跳，回合结束或连接确认失效时清理遗留状态。
+- **历史压缩节点**：恢复会话时分页读取 `session.transcript`，将已保存的节点插入原有历史，保留恢复快照的工具输出；网关不支持存档接口或分页失败时使用原有历史。跨页节点与实时回复序号冲突均已先复现失败再修复；审查后补齐无 `row_id` 的 `tool` 行按 `tool_call_id` 顺序锚定、同槽位追加合并、`heldHistoryEvents` 排空时机与并发恢复/提交边界、`session.transcript` 页数上限（40 页）与响应校验。
+- **门禁状态**：`bun run check`（367 pass / 0 fail / 1325 assertions）、`bun run verify:admission`、`git diff --check` 全部通过；`dist/backend.js` 已重建（WebFetch、事件暂存加固、自动压缩与历史压缩节点待真实 TTY 复验，见 [`progress.md`](progress.md)）。

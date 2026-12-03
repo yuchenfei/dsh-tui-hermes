@@ -9,8 +9,8 @@ External `dsh-TUI` backend plugin (Seam XIV, `tui.dsh/v1alpha1#Backend`) that dr
 
 ## Context Pointers
 
-- **Architecture, module layout, 27-capability matrix, Phase 0–4 plan**: read `docs/implementation-plan.md`.
-- **High-level goals & external repo links**: read `docs/design-brief.md`.
+- **Technical spec, module layout, 27-capability matrix & as-built protocol contract**: read `SPEC.md`.
+- **Current status, pending verification & next action**: read `docs/progress.md` (historical logs in `docs/progress-archive.md`; archived v0.1 plan in `docs/plans/v0.1-bootstrap.md`).
 - **Exact Hermes RPC / event schemas**: verify against `~/.hermes/hermes-agent/apps/shared/src/gateway-contract.openrpc.json` and `tui_gateway/contracts/` before coding wire calls (prose docs drift).
 - **Exact `dsh-TUI` Seam XIV contracts & fixtures**: inspect `${DSH_TUI_DIR:-../dsh-TUI}` (`src/agent/`, `scripts/fixtures/third-party-backend/`, `tui-profile/notes/0009-backend-contribution.md`).
 
@@ -29,7 +29,8 @@ External `dsh-TUI` backend plugin (Seam XIV, `tui.dsh/v1alpha1#Backend`) that dr
 bun run typecheck          # tsc --noEmit (src/ typed strictly against Node, no Bun globals)
 bun run build              # bun build --target=node --format=esm + Node compatibility gate
 bun test                   # offline unit tests
-bun run verify:admission   # Phase 1+: dsh-TUI validateBackendSpec / backendAdmission / assembly check
+bun run verify:admission   # dsh-TUI validateBackendSpec / backendAdmission / assembly check
+bun run check              # typecheck + build + test
 ```
 
 Local `dsh-TUI` host defaults to `../dsh-TUI` (override with `DSH_TUI_DIR`). `dsh-TUI` itself uses `pnpm`.

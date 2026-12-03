@@ -50,7 +50,8 @@ bun run check             # typecheck + build + test
 
 ## Documentation
 
-- [docs/implementation-plan.md](docs/implementation-plan.md) — Architecture decisions, module layout, capability matrix, and phased plan
-- [docs/design-brief.md](docs/design-brief.md) — High-level handoff brief and external references
-- [docs/progress.md](docs/progress.md) — Current phase status, verification checklist, and session handoff log
-- [AGENTS.md](AGENTS.md) — Hard invariants and pointers for coding agents
+- [SPEC.md](SPEC.md) — Architecture decisions, module layout, 27-capability matrix, and as-built protocol contract
+- [AGENTS.md](AGENTS.md) — Hard invariants, verification commands, and pointers for coding agents
+- [docs/progress.md](docs/progress.md) — Current release state, pending checks, and session handoff
+- [docs/progress-archive.md](docs/progress-archive.md) — Phase 0–4 verification checklist and historical session logs
+- [docs/plans/v0.1-bootstrap.md](docs/plans/v0.1-bootstrap.md) — Archived v0.1 phased bootstrap plan
