@@ -346,6 +346,7 @@ export interface SessionCreateParams {
   readonly cwd_explicit?: boolean
   readonly close_on_disconnect?: boolean
   readonly client?: { readonly name: string; readonly version?: string }
+  readonly client_env?: Readonly<Record<string, string>>
 }
 
 export interface SessionResumeParams {

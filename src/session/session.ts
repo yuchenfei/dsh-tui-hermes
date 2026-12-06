@@ -71,6 +71,7 @@ import {
 import type { HermesGatewayClient } from '../hermes/ws-client.js'
 import { createHermesSessionPrefs } from '../prefs.js'
 import { createHermesCapabilities } from './capabilities.js'
+import { collectClientEnv, type ClientEnvDeps } from './client-env.js'
 import { createHermesEventTranslator } from './event-translator.js'
 import { createHermesTranscriptPager, insertStoredCompactions, translateHermesHistory } from './history-translator.js'
 import { createHermesPermissionBridge } from './permissions.js'
@@ -99,6 +100,8 @@ export interface OpenHermesSessionOptions {
   readonly prefs?: BackendSessionPrefs
   readonly now?: () => number
   readonly requestIdGenerator?: () => string
+  readonly env?: NodeJS.ProcessEnv
+  readonly clientEnvDeps?: ClientEnvDeps
 }
 
 function safeLocale(host: BackendHost): BackendLocale {
@@ -139,6 +142,8 @@ function buildCreateParams(
   cwd: string,
   host: BackendHost,
   requestIdGenerator: () => string,
+  env: NodeJS.ProcessEnv,
+  clientEnvDeps?: ClientEnvDeps,
 ): Record<string, unknown> {
   if (!client.isCanonical) {
     return {
@@ -170,6 +175,12 @@ function buildCreateParams(
       name: 'dsh-tui-hermes',
       ...(host.appVersion ? { version: host.appVersion } : {}),
     }
+  }
+  if (allowed?.has('client_env')) {
+    params.client_env = collectClientEnv(
+      env,
+      clientEnvDeps === undefined ? {} : { deps: clientEnvDeps },
+    )
   }
 
   if (allowed) {
@@ -230,11 +241,13 @@ export async function openHermesSession(
   const { client } = lease
   const prefs = options.prefs ?? createHermesSessionPrefs(host, now)
 
+  const env = options.env ?? options.poolOptions?.env ?? process.env
+
   let snapshot: LiveSessionSnapshot
   try {
     await client.connect()
     if (target.kind === 'create') {
-      const params = buildCreateParams(client, target.cwd, host, genId)
+      const params = buildCreateParams(client, target.cwd, host, genId, env, options.clientEnvDeps)
       snapshot = await client.request<LiveSessionSnapshot>('session.create', params)
     } else {
       try {

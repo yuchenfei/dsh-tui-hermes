@@ -115,6 +115,8 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       expect(typeof createCall?.params.request_id).toBe('string')
       // Canonical gateway rejects close_on_disconnect when not advertised in session_create.parameters
       expect(createCall?.params.close_on_disconnect).toBeUndefined()
+      // Canonical gateway without client_env advertised omits client_env
+      expect(createCall?.params.client_env).toBeUndefined()
 
       const batches: Array<{ events: readonly AgentEvent[]; meta: AgentEventMeta }> = []
       session.subscribe((events, meta) => batches.push({ events, meta }))
@@ -184,7 +186,10 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       info: { cwd: '/workspace/app', model: 'gpt-5' },
     }))
 
-    const created = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const created = await openHermesSession(
+      { kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease, env: { PATH: '/usr/bin' } },
+    )
+    expect(client.isCanonical).toBe(false)
     const createCall = gateway.rpcCalls.find(c => c.method === 'session.create')
     expect(createCall?.params).toEqual({
       cwd: '/workspace/app',
@@ -192,6 +197,7 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       source: 'tui',
       close_on_disconnect: false,
     })
+    expect(createCall?.params).not.toHaveProperty('client_env')
     await created.dispose()
 
     const resumed = await openHermesSession({ kind: 'resume', sessionId: 'stored-sess-1' }, makeHost(), { lease })
@@ -926,7 +932,10 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
 
 describe('openHermesSession — Phase 3 capabilities & history integration', () => {
   test('restores stored compaction checkpoints between resume messages across transcript pages', async () => {
-    const { gateway, client, lease } = makeHarness({ canonical: true })
+    const { gateway, client, lease } = makeHarness({
+      canonical: true,
+      createParameters: ['request_id', 'source', 'cwd', 'cwd_explicit', 'client_env'],
+    })
     const before = { role: 'user', row_id: 8, text: 'Before compaction' }
     const after = { role: 'user', row_id: 12, text: 'After compaction' }
     gateway.onRpc('session.resume', () => ({
@@ -945,9 +954,14 @@ describe('openHermesSession — Phase 3 capabilities & history integration', () 
     gateway.onRpc('session.detach', () => ({ detached: true }))
 
     const session = await openHermesSession(
-      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' }, makeHost(), { lease },
+      { kind: 'resume', sessionId: 'stored-resume-1', cwd: '/workspace/app' },
+      makeHost(),
+      { lease, env: { PATH: '/usr/bin' } },
     )
     try {
+      const resumeCall = gateway.rpcCalls.find(c => c.method === 'session.resume')
+      expect(resumeCall?.params).toEqual({ session_id: 'stored-resume-1', display_projection: true })
+      expect(resumeCall?.params).not.toHaveProperty('client_env')
       const events = await session.history()
       const messages = events.filter(event => event.type === 'user.message' || event.type === 'assistant.message')
       expect(messages).toMatchObject([
@@ -1684,6 +1698,125 @@ describe('openHermesSession — Phase 3 capabilities & history integration', () 
     } finally {
       await session.dispose()
       await client.close()
+    }
+  })
+
+  test('omits client_env on canonical session.create without a creation contract', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    gateway.onRpc('runtime.describe', () => ({ authority_epoch: gateway.authorityEpoch }))
+    installDefaultCreateHandler(gateway)
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const session = await openHermesSession(
+      { kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease, env: { PATH: '/usr/bin' } },
+    )
+    try {
+      expect(client.isCanonical).toBe(true)
+      expect(client.creationContract).toBeUndefined()
+      const createCall = gateway.rpcCalls.find(c => c.method === 'session.create')
+      expect(createCall?.params).toMatchObject({ source: 'tui', cwd: '/workspace/app', cwd_explicit: true })
+      expect(createCall?.params).not.toHaveProperty('client_env')
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('forwards filtered client_env on canonical session.create when advertised and omits it when not', async () => {
+    const configYaml = [
+      'terminal:',
+      '  client_env_passthrough:',
+      '    - REX_SESSION',
+      '    - REX_BLOCK',
+      '    - REX_SERVER',
+      '    - REX_BIN_DIR',
+      '    - REX_TOKEN',
+    ].join('\n')
+    const clientEnvDeps = {
+      homedir: () => '/home/tester',
+      platform: 'linux' as const,
+      existsSync: () => false,
+      readFileSync: () => configYaml,
+    }
+    const env: NodeJS.ProcessEnv = {
+      PATH: '/usr/local/bin:/usr/bin',
+      NODE_ENV: 'production',
+      NODE_AUTH_TOKEN: 'secret-npm-token',
+      OPENAI_API_KEY: 'sk-secret',
+      HERMES_HOME: '/home/tester/.hermes',
+      HERMES_INFERENCE_PROVIDER: 'anthropic',
+      REX_SESSION: 'sess-42',
+      REX_BLOCK: 'blk-7',
+      REX_SERVER: 'unix:///tmp/rex.sock',
+      REX_BIN_DIR: '/opt/rex/bin',
+      REX_TOKEN: 'secret-rex-token',
+      UNRELATED_VAR: 'ignored',
+    }
+
+    // 1. Advertises client_env -> attaches filtered allowlist including REX_*
+    const withEnv = makeHarness({
+      canonical: true,
+      createParameters: ['request_id', 'source', 'cwd', 'cwd_explicit', 'client', 'client_env'],
+    })
+    installDefaultCreateHandler(withEnv.gateway)
+    withEnv.gateway.onRpc('session.detach', () => ({ detached: true }))
+
+    const sessionWithEnv = await openHermesSession(
+      { kind: 'create', cwd: '/workspace/app' },
+      makeHost({ appVersion: '0.20.2' }),
+      { lease: withEnv.lease, env, clientEnvDeps },
+    )
+    try {
+      const createCall = withEnv.gateway.rpcCalls.find(c => c.method === 'session.create')
+      expect(createCall?.params).toMatchObject({
+        source: 'tui',
+        cwd: '/workspace/app',
+        cwd_explicit: true,
+        client: { name: 'dsh-tui-hermes', version: '0.20.2' },
+        client_env: {
+          HERMES_INFERENCE_PROVIDER: 'anthropic',
+          NODE_ENV: 'production',
+          PATH: '/usr/local/bin:/usr/bin',
+          REX_BIN_DIR: '/opt/rex/bin',
+          REX_BLOCK: 'blk-7',
+          REX_SERVER: 'unix:///tmp/rex.sock',
+          REX_SESSION: 'sess-42',
+        },
+      })
+      const forwarded = createCall?.params.client_env as Record<string, string>
+      expect(forwarded.OPENAI_API_KEY).toBeUndefined()
+      expect(forwarded.NODE_AUTH_TOKEN).toBeUndefined()
+      expect(forwarded.REX_TOKEN).toBeUndefined()
+      expect(forwarded.HERMES_HOME).toBeUndefined()
+      expect(forwarded.UNRELATED_VAR).toBeUndefined()
+    } finally {
+      await sessionWithEnv.dispose()
+      await withEnv.client.close()
+    }
+    expect(withEnv.gateway.rpcCalls.some(c => c.method === 'session.close')).toBe(false)
+
+    // 2. Does NOT advertise client_env -> omits client_env completely
+    const withoutEnv = makeHarness({
+      canonical: true,
+      createParameters: ['request_id', 'source', 'cwd', 'cwd_explicit', 'client'],
+    })
+    installDefaultCreateHandler(withoutEnv.gateway)
+    const sessionWithoutEnv = await openHermesSession(
+      { kind: 'create', cwd: '/workspace/app' },
+      makeHost(),
+      { lease: withoutEnv.lease, env, clientEnvDeps },
+    )
+    try {
+      const createCall = withoutEnv.gateway.rpcCalls.find(c => c.method === 'session.create')
+      expect(createCall?.params.client_env).toBeUndefined()
+      expect(createCall?.params).toMatchObject({
+        source: 'tui',
+        cwd: '/workspace/app',
+        cwd_explicit: true,
+      })
+    } finally {
+      await sessionWithoutEnv.dispose()
+      await withoutEnv.client.close()
     }
   })
 })

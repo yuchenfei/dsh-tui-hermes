@@ -14,7 +14,7 @@
 
 ## Verification Snapshot
 
-- **最新离线门禁（HEAD）**：`bun run check`（367 pass / 0 fail / 1325 assertions）、`bun run verify:admission`、`git diff --check` 全部通过；`dist/backend.js` 已重建。
+- **最新门禁（HEAD）**：`bun run check`（412 pass / 0 fail / 1408 assertions）、`bun run verify:admission`、`git diff --check` 全部通过；`dist/backend.js` 已重建；已在真实 Rex pane 下验证 `client_env`（`REX_BLOCK`）成功送达 Hermes Gateway 工具子进程且无 `NOT_LOCAL_WARNING`。
 - **Phase 0–4 验收**：见 [`plans/v0.1-bootstrap.md`](plans/v0.1-bootstrap.md) 与 [`progress-archive.md`](progress-archive.md)。
 
 | 修复项（Phase 4 之后） | 离线单测 / 准入 | 真实 TTY 复验 | 详情 |
@@ -23,3 +23,4 @@
 | WebFetch 404 卡片 & 提交期事件暂存加固 | ✅ | ⏳ 待复验 | [`progress-archive.md`](progress-archive.md) |
 | 自动压缩状态转换 | ✅ | ⏳ 待复验 | [`progress-archive.md`](progress-archive.md) |
 | 历史压缩节点（`session.transcript` 分页拼接） | ✅ | ⏳ 待复验 | [`progress-archive.md`](progress-archive.md) |
+| `session.create` `client_env` 白名单转发（含 `terminal.client_env_passthrough`） | ✅ | ✅ | [`src/session/client-env.ts`](../src/session/client-env.ts) |

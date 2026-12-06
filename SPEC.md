@@ -69,6 +69,7 @@ dsh-tui-hermes/
 │   │   └── replay.ts                 # 每会话 seq/epoch 追踪、session.events.since 补洞与重快照判定
 │   ├── session/
 │   │   ├── session.ts                # AgentSession 状态机、submit 4 种 placement、cancel、事件暂存、dispose
+│   │   ├── client-env.ts             # session.create client_env 白名单采集、密钥过滤与 config.yaml passthrough 解析
 │   │   ├── event-translator.ts       # Hermes 实时事件 → dsh-TUI AgentEvent[] 与 wake 节奏
 │   │   ├── history-translator.ts     # session.resume / session.history / session.transcript 回放与压缩节点拼接
 │   │   ├── tool-presentation.ts      # 内置工具、WebFetch/Terminal/Patch/Delegate 等结构化展示卡片
@@ -136,6 +137,7 @@ dsh-tui-hermes/
 
 1. **打开与释放（[src/session/session.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/session/session.ts)）**：
    - `open` 支持 `create`（`session.create`）与 `resume`（`session.resume`）；在 `client.isCanonical` 下，历史恢复会分页读取 `session.transcript`（上限 40 页）并按锚点把历史压缩节点插回快照时间线，同时保留 `snapshot.messages` 中的工具输出。
+   - 仅当 Canonical 网关在创建契约中声明 `client_env` 时，才随 `session.create` 发送该字段。`session.resume` 沿用创建时冻结的策略。`terminal.client_env_passthrough` 只读取用户的 `config.yaml`，不合并托管配置、不展开 `${VAR}`、不回退到备份。配置目录和 profile 按 `resolveHermesHome` 解析。
    - Canonical 写操作通过 `session.mutate` 携带 `expected_revision` / `expected_generation` 并自动处理 fence 冲突重试。
    - `dispose()` 撤销本地监听器与挂起的审批/提问，Canonical 下尽最大努力发送 `session.detach`（不传 `end_reason`），**绝不调用 `session.close`**。
 2. **输入提交（4 种 Placement）与事件暂存**：
