@@ -2,17 +2,35 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
-  release:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  attach-tarball:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
 
       - uses: oven-sh/setup-bun@v2
 
@@ -27,8 +45,10 @@ jobs:
         run: bun run check
 
       - name: Verify tag matches package.json version
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          TAG_VERSION="${TAG_NAME#v}"
           PKG_VERSION="$(node -p "require('./package.json').version")"
           if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
             echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)" >&2
@@ -45,17 +65,11 @@ jobs:
             await mod.closeHermesGateway();
           '
 
-      - name: Pack release tarball
-        id: pack
-        run: |
-          TARBALL="$(npm pack --silent | tail -n 1)"
-          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
-          ls -lh "$TARBALL"
-
-      - name: Create GitHub Release
+      - name: Pack and upload release tarball
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "${{ steps.pack.outputs.tarball }}" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          ls -lh "$TARBALL"
+          gh release upload "$TAG_NAME" "$TARBALL" --clobber
