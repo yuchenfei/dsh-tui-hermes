@@ -65,7 +65,6 @@ import {
   type SessionLiveInfo,
   type SessionMutateResult,
   type SessionSteerResult,
-  type StoredTranscriptResult,
   type TranscriptMessage,
 } from '../hermes/rpc-types.js'
 import type { HermesGatewayClient } from '../hermes/ws-client.js'
@@ -76,10 +75,11 @@ import { createHermesEventTranslator } from './event-translator.js'
 import { createHermesTranscriptPager, insertStoredCompactions, translateHermesHistory } from './history-translator.js'
 import { createHermesPermissionBridge } from './permissions.js'
 import { createHermesQuestionBridge } from './questions.js'
+import { positiveRowId, type LiveRewindPrompt } from './rewind.js'
+import { loadCanonicalTranscript } from './stored-transcript.js'
 
 const HERMES_BACKEND_ID = 'hermes'
 const DETACH_TIMEOUT_MS = 3_000
-const MAX_TRANSCRIPT_PAGES = 40
 
 type LiveSessionStatus = 'idle' | 'running' | 'requires-action' | 'disposed'
 
@@ -88,6 +88,8 @@ type EventListener = (batch: readonly AgentEvent[], meta: AgentEventMeta) => voi
 interface TrackedFollowup {
   readonly id: string
   readonly text: string
+  readonly submittedText: string
+  readonly hasImages: boolean
   readonly placement: 'followup'
   readonly admissionId?: string
   observedQueued?: boolean
@@ -338,6 +340,9 @@ export async function openHermesSession(
     replay = false,
   ): void => {
     if (events.length === 0) return
+    if (!disposing && events.some(event => event.type === 'compaction.end' && event.contextReplaced === true)) {
+      refreshRewindAfterCompaction()
+    }
     const meta: AgentEventMeta = { replay, ...(wake === undefined ? {} : { wake }) }
     if (listeners.size === 0 || flushingBacklog) {
       backlog.push({ events, meta })
@@ -404,12 +409,60 @@ export async function openHermesSession(
 
   const transcriptPager = createHermesTranscriptPager([])
   let settledDelegationTasks: ReadonlySet<string> = new Set()
+  const livePrompts = new Map<string, LiveRewindPrompt>()
+  let initialRowId = 0
+  let initialCount = snapshot.message_count ?? 0
+  let restoredMessages: readonly TranscriptMessage[] | undefined
+  // Positional anchors still refer to the history originally displayed by the host.
+  let anchorMessages: readonly TranscriptMessage[] | undefined
+  let compacted = false
+  let rewindBaselineVersion = 0
+  let liveBaselineReady = true
+  let rewindBaselineRead: Promise<void> | undefined
+  const trackingInitialHistory = () => rewindBaselineVersion === 0
+    && submissionsInFlight === 0 && livePrompts.size === 0 && trackedQueue.size === 0
+
+  const recordBaselineRows = (rows: readonly TranscriptMessage[]): void => {
+    for (const row of rows) initialRowId = Math.max(initialRowId, positiveRowId(row) ?? 0)
+  }
+
+  const refreshRewindAfterCompaction = (): void => {
+    compacted = true
+    const version = ++rewindBaselineVersion
+    livePrompts.clear()
+    if (!client.isCanonical) return
+
+    // The newest page establishes a boundary after the copied rows in the replacement segment.
+    liveBaselineReady = false
+    rewindBaselineRead = loadCanonicalTranscript(client, storedSessionId, () => disposing, () => true)
+      .then(rows => {
+        if (disposing || version !== rewindBaselineVersion) return
+        initialRowId = 0
+        recordBaselineRows(rows)
+        initialCount = rows.filter(row => row.row_kind !== 'compaction').length
+        liveBaselineReady = true
+      })
+      .catch(error => {
+        if (disposing || version !== rewindBaselineVersion) return
+        safeDebug(host, `hermes: rewind baseline refresh failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+      .finally(() => {
+        if (version === rewindBaselineVersion) rewindBaselineRead = undefined
+      })
+  }
 
   const applyTranslatedHistory = (
     messages: readonly TranscriptMessage[],
     rawMessages?: readonly TranscriptMessage[],
   ): readonly AgentEvent[] => {
     const translated = translateHermesHistory(messages, { sessionId, cwd, now, rawMessages })
+    anchorMessages = messages
+    if (rewindBaselineVersion === 0) restoredMessages = messages
+    if (trackingInitialHistory()) {
+      initialCount = messages.filter(row => row.row_kind !== 'compaction').length
+      recordBaselineRows(messages)
+      if (rawMessages) recordBaselineRows(rawMessages)
+    }
     anchorToRowId = translated.anchorToRowId
     anchorToCount = translated.anchorToCount
     translator.seedCounters(translated.maxSeq, translated.maxTurn)
@@ -556,6 +609,10 @@ export async function openHermesSession(
     getExecutionGeneration: () => executionGeneration,
     getAnchorRowId: anchor => anchorToRowId.get(anchor),
     getAnchorCount: anchor => anchorToCount.get(anchor),
+    getRewindHistory: () => ({
+      livePrompts, initialRowId, initialCount, compacted, liveBaselineReady,
+      ...(restoredMessages && { restoredMessages }), ...(anchorMessages && { anchorMessages }),
+    }),
     getCurrentPendingItems: currentPendingItems,
     isDelegationSettledInHistory: taskId => settledDelegationTasks.has(taskId),
     mutate,
@@ -572,6 +629,7 @@ export async function openHermesSession(
     if (claimedEntries.length === 0) return
     const events: AgentEvent[] = []
     for (const entry of claimedEntries) {
+      livePrompts.set(`user-${entry.id}`, { text: entry.submittedText.trim(), hasImages: entry.hasImages })
       events.push({
         type: 'user.message',
         id: entry.id,
@@ -813,6 +871,18 @@ export async function openHermesSession(
         buildResumeParams(client, sessionId),
       )
       if (disposing) return
+      rewindBaselineVersion += 1
+      rewindBaselineRead = undefined
+      livePrompts.clear()
+      const rawMessages = Array.isArray(fresh.messages) ? fresh.messages : undefined
+      const displayMessages = Array.isArray(fresh.display_messages) ? fresh.display_messages : undefined
+      restoredMessages = displayMessages?.length ? displayMessages : rawMessages ?? displayMessages
+      initialRowId = 0
+      if (restoredMessages) recordBaselineRows(restoredMessages)
+      if (rawMessages && rawMessages !== restoredMessages) recordBaselineRows(rawMessages)
+      initialCount = restoredMessages?.filter(row => row.row_kind !== 'compaction').length ?? fresh.message_count ?? 0
+      liveBaselineReady = restoredMessages !== undefined || fresh.message_count === 0
+      anchorMessages ??= []
       if (typeof fresh.subscription_id === 'string' && fresh.subscription_id !== '') {
         subscriptionId = fresh.subscription_id
       }
@@ -1038,6 +1108,7 @@ export async function openHermesSession(
   })
 
   const emitUserMessage = (input: AgentInput, text: string): void => {
+    livePrompts.set(`user-${input.clientMessageId}`, { text: text.trim(), hasImages: Boolean(input.images?.length) })
     emit([{
       type: 'user.message',
       id: input.clientMessageId,
@@ -1058,6 +1129,7 @@ export async function openHermesSession(
     effort: caps.capability.effort,
     compact: caps.capability.compact,
     fork: caps.capability.fork,
+    rewind: caps.capability.rewind,
     subagents: caps.capability.subagents,
     transcript: transcriptPager.capability,
     mcp: caps.capability.mcp,
@@ -1089,26 +1161,9 @@ export async function openHermesSession(
 
     if (client.isCanonical && target.kind === 'resume' && !disposing) {
       try {
-        const pages: (readonly TranscriptMessage[])[] = []
-        const seen = new Set<string>()
-        let cursor: string | null | undefined
-        let fetchedPages = 0
-        do {
-          fetchedPages += 1
-          if (fetchedPages > MAX_TRANSCRIPT_PAGES) throw new Error('Transcript exceeded page limit')
-          const page: StoredTranscriptResult = await client.request('session.transcript', {
-            session_id: storedSessionId, order: 'latest', limit: 500,
-            ...(cursor ? { cursor } : {}),
-          })
-          if (disposing) return []
-          if (!Array.isArray(page?.rows)) throw new Error('Invalid transcript page')
-          if (cursor && page.reset) pages.length = 0
-          pages.push(page.rows)
-          cursor = page.next_cursor
-          if (cursor && seen.has(cursor)) throw new Error('Repeated transcript cursor')
-          if (cursor) seen.add(cursor)
-        } while (cursor)
-        const stored = pages.reverse().flat()
+        const stored = await loadCanonicalTranscript(client, storedSessionId, () => disposing)
+        if (disposing) return []
+        if (trackingInitialHistory()) recordBaselineRows(stored)
         messages = messages === undefined ? stored : insertStoredCompactions(messages, stored)
       } catch (error) {
         if (!isMethodNotFoundError(error)) {
@@ -1239,6 +1294,10 @@ export async function openHermesSession(
         ? await caps.uploadInputImages(input.images)
         : undefined
 
+      // Keep new admissions outside the history boundary read for compaction.
+      while (rewindBaselineRead) await rewindBaselineRead
+      if (disposing) return { accepted: false, dropped: true, reason: 'Session disposed' }
+
       switch (placement) {
         case 'turn': {
           return withSubmissionEvents(async () => {
@@ -1324,6 +1383,8 @@ export async function openHermesSession(
             trackedQueue.set(input.clientMessageId, {
               id: input.clientMessageId,
               text: input.text || effectiveText,
+              submittedText: effectiveText,
+              hasImages,
               placement: 'followup',
               ...(typeof result?.admission_id === 'string' && result.admission_id !== ''
                 ? { admissionId: result.admission_id }

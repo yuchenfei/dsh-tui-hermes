@@ -72,6 +72,209 @@ function installDefaultCreateHandler(gateway: MockGateway, overrides: Record<str
   }))
 }
 
+describe('conversation rewind through the session surface', () => {
+  for (const canonical of [true, false]) {
+    test(`rewinds restored and live user anchors on ${canonical ? 'canonical' : 'legacy'}`, async () => {
+      const { gateway, client, lease } = makeHarness({ canonical })
+      const rows = [
+        { role: 'user', row_id: 10, text: 'repeat' },
+        { role: 'assistant', row_id: 20, text: 'first reply' },
+        { role: 'user', row_id: 30, text: 'second' },
+        { role: 'assistant', row_id: 40, text: 'second reply' },
+      ]
+      const readRows = () => canonical ? rows : rows.map(({ role, text }) => ({ role, text }))
+      gateway.onRpc('session.resume', () => ({
+        session_id: 'live-sess-1', stored_session_id: 'stored-sess-1', subscription_id: 'sub-1',
+        revision: 4, execution_generation: 1, display_messages: readRows(),
+      }))
+      const readMethod = canonical ? 'session.transcript' : 'session.history'
+      gateway.onRpc(readMethod, () => canonical ? { rows: readRows() } : { messages: readRows() })
+      gateway.onRpc('session.detach', () => ({ detached: true }))
+      gateway.onRpc('prompt.submit', params => ({
+        status: params.queued ? 'queued' : 'started', admission_id: 'followup-admission', execution_generation: 2,
+      }))
+      const branchMethod = canonical ? 'session.mutate' : 'session.branch'
+      gateway.onRpc(branchMethod, () => canonical
+        ? { branched_session_id: 'child' }
+        : { session_id: 'child-live', stored_session_id: 'child' })
+      const branchCalls = () => gateway.rpcCalls.filter(call => call.method === branchMethod).map(call => call.params)
+      const session = await openHermesSession(
+        { kind: 'resume', sessionId: 'stored-sess-1' }, makeHost(), { lease },
+      )
+      const events: AgentEvent[] = []
+      session.subscribe(batch => events.push(...batch))
+
+      try {
+        const history = await session.history()
+        const userAnchors = history.flatMap(event => event.type === 'user.message' ? [event.anchor] : [])
+        expect(userAnchors).toEqual(canonical ? ['hermes-row-10', 'hermes-row-30'] : ['hermes-msg-0', 'hermes-msg-2'])
+        const rewind = session.capabilities.rewind!
+        expect(rewind.preview).toBeUndefined()
+        expect(await rewind.rewind(userAnchors[0]!, 'conversation')).toEqual({
+          kind: 'refused', reason: expect.stringMatching(/first user message/u),
+        })
+        expect(await rewind.rewind('unknown-anchor', 'conversation')).toEqual({
+          kind: 'refused', reason: expect.stringMatching(/could not be found/u),
+        })
+        expect(branchCalls()).toEqual([])
+
+        const result = { kind: 'rewound', session: { backendId: 'hermes', sessionId: 'child' } } as const
+        expect(await rewind.rewind(userAnchors[1]!, 'conversation')).toEqual(result)
+
+        expect(await session.submit({ clientMessageId: 'live', text: ' repeat ' }, 'turn')).toEqual({ accepted: true })
+        await waitFor(() => events.some(event => event.type === 'user.message' && event.anchor === 'user-live'))
+        expect(await rewind.rewind('user-live', 'conversation')).toMatchObject({ kind: 'refused' })
+        rows.push({ role: 'user', row_id: 50, text: 'repeat' }, { role: 'assistant', row_id: 60, text: 'live reply' })
+        expect(await rewind.rewind('user-live', 'conversation')).toEqual(result)
+
+        expect(await session.submit({ clientMessageId: 'queued', text: 'repeat' }, 'followup')).toEqual({ accepted: true })
+        expect(events.some(event => event.type === 'user.message' && event.anchor === 'user-queued')).toBe(false)
+        rows.push({ role: 'user', row_id: 70, text: 'repeat' })
+        gateway.pushEvent({ type: 'message.start', session_id: 'live-sess-1', admission_id: 'followup-admission', payload: {} })
+        await waitFor(() => events.some(event => event.type === 'user.message' && event.anchor === 'user-queued'))
+        expect(await rewind.rewind('user-queued', 'conversation')).toEqual(result)
+
+        expect(branchCalls()).toEqual(canonical
+          ? [20, 40, 60].map((through_message_id, index) => ({
+            session_id: 'live-sess-1', request_id: expect.any(String), expected_revision: 4,
+            expected_generation: index === 0 ? 1 : 2, operation: 'branch', payload: { through_message_id },
+          }))
+          : [2, 4, 6].map(count => ({ session_id: 'live-sess-1', count })))
+        expect(gateway.rpcCalls.filter(call => call.method === readMethod)).toHaveLength(canonical ? 7 : 6)
+        expect(session.ref.sessionId).toBe('stored-sess-1')
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    })
+  }
+
+  for (const canonical of [true, false]) {
+    test(`rewind respects a context replacement on ${canonical ? 'canonical' : 'legacy'}`, async () => {
+      const { gateway, client, lease } = makeHarness({ canonical })
+      let rows = [
+        { role: 'user', row_id: 10, text: 'original' },
+        { role: 'assistant', row_id: 20, text: 'reply' },
+      ]
+      installDefaultCreateHandler(gateway)
+      gateway.onRpc('prompt.submit', () => ({ status: 'started', execution_generation: 2 }))
+      gateway.onRpc('session.transcript', () => ({ rows }))
+      gateway.onRpc('session.history', () => ({ messages: rows }))
+      const branchMethod = canonical ? 'session.mutate' : 'session.branch'
+      const compacted = () => {
+        rows = [
+          { role: 'user', row_id: 50, text: 'repeat' },
+          { role: 'assistant', row_id: 60, text: 'retained reply' },
+        ]
+        return { status: 'ok', compressed: true }
+      }
+      gateway.onRpc('session.mutate', ({ operation }) => operation === 'compress'
+        ? compacted() : { branched_session_id: 'child' })
+      gateway.onRpc('session.compress', compacted)
+      gateway.onRpc('session.branch', () => ({ stored_session_id: 'child' }))
+      const branchCalls = () => gateway.rpcCalls.filter(call => call.method === branchMethod && call.params.operation !== 'compress')
+      const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+      try {
+        await session.submit({ clientMessageId: 'discarded', text: 'lost during compaction' }, 'turn')
+        await session.capabilities.compact!.run()
+        await session.submit({ clientMessageId: 'new', text: 'repeat' }, 'turn')
+        const rewind = session.capabilities.rewind!
+        expect(await rewind.rewind('user-new', 'conversation')).toMatchObject({ kind: 'refused' })
+        rows.push({ role: 'user', row_id: 70, text: 'repeat' })
+        if (canonical) {
+          expect(await rewind.rewind('user-new', 'conversation')).toMatchObject({ kind: 'rewound' })
+          expect(await rewind.rewind('user-discarded', 'conversation')).toMatchObject({ kind: 'refused' })
+          expect(branchCalls().map(call => call.params.payload)).toEqual([{ through_message_id: 60 }])
+        } else {
+          expect(await rewind.rewind('user-new', 'conversation')).toEqual({
+            kind: 'refused', reason: expect.stringMatching(/branch count/u),
+          })
+          expect(branchCalls()).toEqual([])
+        }
+      } finally {
+        await session.dispose()
+        await client.close()
+      }
+    })
+  }
+
+  test('rewind refreshes the baseline after replay recovery replaces the snapshot', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    let rows = [
+      { role: 'user', row_id: 110, text: 'initial' },
+      { role: 'assistant', row_id: 120, text: 'initial reply' },
+    ]
+    installDefaultCreateHandler(gateway, { display_messages: rows })
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-sess-1', display_messages: rows, last_sequence: 10,
+      info: { title: 'Recovered' },
+    }))
+    gateway.onRpc('session.events.since', () => ({ events: [], truncated: true, latest_seq: 10 }))
+    gateway.onRpc('session.transcript', () => ({ rows }))
+    gateway.onRpc('prompt.submit', () => ({ status: 'started' }))
+    gateway.onRpc('session.mutate', () => ({ branched_session_id: 'child' }))
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    const events: AgentEvent[] = []
+    session.subscribe(batch => events.push(...batch))
+    try {
+      await session.submit({ clientMessageId: 'removed', text: 'dropped' }, 'turn')
+      rows = [
+        { role: 'user', row_id: 10, text: 'repeat' },
+        { role: 'assistant', row_id: 20, text: 'recovered reply' },
+      ]
+      gateway.dropCurrentConnection(1006, 'reconnect')
+      await waitFor(() => events.some(event => event.type === 'session.title' && event.title === 'Recovered'))
+      await session.submit({ clientMessageId: 'new', text: 'repeat' }, 'turn')
+      const rewind = session.capabilities.rewind!
+      expect(await rewind.rewind('user-new', 'conversation')).toMatchObject({ kind: 'refused' })
+      rows.push({ role: 'user', row_id: 30, text: 'repeat' })
+      expect(await rewind.rewind('user-new', 'conversation')).toMatchObject({ kind: 'rewound' })
+      expect(await rewind.rewind('user-removed', 'conversation')).toMatchObject({ kind: 'refused' })
+      expect(gateway.rpcCalls.filter(call => call.method === 'session.mutate').map(call => call.params.payload))
+        .toEqual([{ through_message_id: 20 }])
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
+  test('rewind matches image projections only for prompts submitted with attachments', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    installDefaultCreateHandler(gateway)
+    gateway.onRpc('prompt.submit', () => ({ status: 'started' }))
+    gateway.onRpc('image.attach_bytes', () => ({ path: '/cache/shot.png', mime: 'image/png' }))
+    let projected = 'inspect\n[image]\n[image]'
+    gateway.onRpc('session.transcript', () => ({ rows: [
+      { role: 'assistant', row_id: 10, text: 'previous' },
+      { role: 'user', row_id: 20, text: projected },
+      { role: 'user', row_id: 30, text: 'literal\n[image]' },
+      { role: 'user', row_id: 40, text: 'literal\n[image]\n[image]' },
+    ] }))
+    gateway.onRpc('session.mutate', () => ({ branched_session_id: 'child' }))
+    const image: ImageRef = {
+      id: 'shot', width: 1, height: 1, name: 'shot.png', mediaType: 'image/png',
+      read: async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    }
+    const session = await openHermesSession({ kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease })
+    try {
+      await session.submit({ clientMessageId: 'image', text: 'inspect', images: [image] }, 'turn')
+      await session.submit({ clientMessageId: 'plain', text: 'literal\n[image]' }, 'turn')
+      const rewind = session.capabilities.rewind!
+      for (const suffix of ['\n[image]\n[image]', '\n\n@image:/cache/shot.png\n@image:"/cache/second shot.png"',
+        '\n\n[Image attached at: /cache/shot.png]\n[Image attached at: /cache/second shot.png]']) {
+        projected = `inspect${suffix}`
+        expect(await rewind.rewind('user-image', 'conversation')).toMatchObject({ kind: 'rewound' })
+      }
+      expect(await rewind.rewind('user-plain', 'conversation')).toMatchObject({ kind: 'rewound' })
+      expect(gateway.rpcCalls.filter(call => call.method === 'session.mutate').map(call => call.params.payload))
+        .toEqual([10, 10, 10, 20].map(through_message_id => ({ through_message_id })))
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+})
+
 describe('openHermesSession — Phase 2 core chat loop', () => {
   test('creates canonical session with cwd + cwd_explicit, streams text/reasoning/tools, and disposes without session.close', async () => {
     const { gateway, client, lease, isReleased } = makeHarness({ canonical: true })
@@ -87,14 +290,14 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
     )
 
     try {
-      // Capability parity: runtime keys match the 15 declared manifest capabilities (plus empty `native: {}`)
+      // Capability parity: runtime keys match the manifest, plus empty `native: {}`.
       const manifest = JSON.parse(
         readFileSync(resolve(import.meta.dir, '../../dsh-plugin.json'), 'utf8'),
       ) as { readonly contributes: { readonly 'x-dsh-tui': readonly { readonly spec: { readonly capabilities: readonly string[] } }[] } }
       const declaredCapabilities = manifest.contributes['x-dsh-tui'][0]!.spec.capabilities
       const runtimeCapabilities = Object.keys(session.capabilities).filter(k => k !== 'native')
       expect([...runtimeCapabilities].sort()).toEqual([...declaredCapabilities].sort())
-      expect(runtimeCapabilities).toHaveLength(15)
+      expect(runtimeCapabilities).toHaveLength(16)
       expect(session.capabilities.native).toEqual({})
       expect(session.capabilities.subagents?.history).toBeFunction()
       expect(session.capabilities.mcp?.reconnect).toBeUndefined()

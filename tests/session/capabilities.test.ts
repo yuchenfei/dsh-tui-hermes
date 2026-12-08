@@ -33,6 +33,7 @@ async function fixture(canonical = true, overrides: Partial<HermesCapabilitiesDe
     getContextWindow: () => 8192, getRevision: () => 7, getExecutionGeneration: () => 11,
     getAnchorRowId: anchor => anchor === 'anchor' ? 41 : undefined,
     getAnchorCount: anchor => anchor === 'anchor' ? 3 : undefined,
+    getRewindHistory: () => ({ livePrompts: new Map(), initialRowId: 0, initialCount: 0 }),
     getCurrentPendingItems: () => [{ id: 'pending', text: 'later', placement: 'followup' }],
     isDelegationSettledInHistory: () => false,
     mutate: (operation, payload, options) => client.request('session.mutate', { operation, payload, ...options }),
@@ -206,6 +207,264 @@ describe('commands capability', () => {
     gateway.onRpc('command.dispatch', () => ({ type: 'plugin', display: 'done' }))
     await controller.handleSkillsChanged()
     expect(await controller.tryDispatchSlashCommand(input, '/report')).toEqual({ handled: true, result: { accepted: true } })
+  })
+})
+
+describe('rewind capability', () => {
+  test('branches through the preceding persisted row and omits file preview', async () => {
+    const { cap, gateway, calls } = await fixture()
+    gateway.onRpc('session.transcript', () => ({ rows: [
+      { role: 'user', row_id: 17, text: 'first' },
+      { role: 'assistant', row_id: 29, text: 'reply' },
+      { role: 'system', row_id: 38, text: 'internal' },
+      { role: 'user', row_id: 41, text: 'second' },
+    ] }))
+    gateway.onRpc('session.mutate', () => ({ branched_session_id: 'branch' }))
+
+    expect(cap.rewind?.preview).toBeUndefined()
+    expect(await cap.rewind?.rewind('anchor', 'conversation')).toEqual({
+      kind: 'rewound', session: { backendId: 'hermes', sessionId: 'branch' },
+    })
+    expect(calls()).toEqual([
+      ['session.transcript', { session_id: 'stored', order: 'latest', limit: 500 }],
+      ['session.mutate', { operation: 'branch', payload: { through_message_id: 29 }, withGeneration: true }],
+    ])
+  })
+  test('stops canonical pagination once the target and its predecessor are found', async () => {
+    const { cap, gateway, calls } = await fixture()
+    gateway.onRpc('session.transcript', ({ cursor }) => {
+      if (cursor === undefined) return { rows: [
+        { role: 'user', row_id: 41, text: 'target' },
+        { role: 'assistant', row_id: 42, text: 'after target' },
+      ], next_cursor: '1' }
+      if (cursor === '1') return { rows: [
+        { role: 'assistant', row_id: 39, text: 'previous' },
+        { role: 'tool', name: 'hidden tool', display_kind: 'hidden' },
+      ], next_cursor: '2' }
+      return { rows: [], next_cursor: String(Number(cursor) + 1) }
+    })
+    gateway.onRpc('session.mutate', () => ({ branched_session_id: 'branch' }))
+    expect(await cap.rewind.rewind('anchor', 'conversation')).toMatchObject({ kind: 'rewound' })
+    expect(calls()).toEqual([
+      ['session.transcript', { session_id: 'stored', order: 'latest', limit: 500 }],
+      ['session.transcript', { session_id: 'stored', order: 'latest', limit: 500, cursor: '1' }],
+      ['session.mutate', { operation: 'branch', payload: { through_message_id: 39 }, withGeneration: true }],
+    ])
+  })
+
+  for (const canonical of [true, false]) {
+    const protocol = canonical ? 'transcript' : 'history'
+    for (const readFails of [false, true]) {
+      test(`refuses rewind when disposed during the ${protocol} read${readFails ? ' that fails' : ''}`, async () => {
+        const { cap, gateway, calls, state } = await fixture(canonical)
+        const method = canonical ? 'session.transcript' : 'session.history'
+        gateway.onRpc(method, () => {
+          state.disposed = true
+          if (readFails) throw new Error('read interrupted')
+          const rows = [
+            { role: 'user', row_id: 17, text: 'first' },
+            { role: 'assistant', row_id: 29, text: 'reply' },
+            { role: 'user', row_id: 41, text: 'target' },
+          ]
+          return canonical ? { rows, next_cursor: 'older' } : { messages: rows }
+        })
+        expect(await cap.rewind.rewind('anchor', 'conversation')).toEqual({
+          kind: 'refused', reason: expect.stringMatching(/disposed/u),
+        })
+        expect(calls().map(([name]) => name)).toEqual([method])
+      })
+    }
+  }
+
+  for (const locale of ['en', 'zh'] as const) {
+    test(`refuses a canonical boundary that would drop interrupted tool results in ${locale}`, async () => {
+      const { cap, gateway, calls, state } = await fixture()
+      state.locale = locale
+      gateway.onRpc('session.transcript', () => ({ rows: [
+        { role: 'user', row_id: 17, text: 'run a tool' },
+        { role: 'tool', name: 'terminal', tool_call_id: 'call-1' },
+        { role: 'user', row_id: 41, text: 'target' },
+      ] }))
+      gateway.onRpc('session.mutate', () => ({ branched_session_id: 'truncated-branch' }))
+      expect(await cap.rewind.rewind('anchor', 'conversation')).toEqual({
+        kind: 'refused', reason: expect.stringMatching(locale === 'zh' ? /工具/u : /tool/u),
+      })
+      expect(calls().map(([name]) => name)).toEqual(['session.transcript'])
+    })
+
+    for (const mode of ['files', 'both'] as const) {
+      test(`refuses ${mode} rewind in ${locale} and points to /rollback`, async () => {
+        const { cap, calls, state } = await fixture()
+        state.locale = locale
+        const result = await cap.rewind.rewind('anchor', mode)
+        expect(result).toEqual({
+          kind: 'refused', reason: expect.stringMatching(locale === 'zh' ? /按目录.*\/rollback/u : /directory-scoped.*\/rollback/u),
+        })
+        expect(calls()).toEqual([])
+      })
+    }
+
+    test(`refuses rewind on a disposed session in ${locale}`, async () => {
+      const { cap, calls, state } = await fixture()
+      state.locale = locale
+      state.disposed = true
+      expect(await cap.rewind.rewind('anchor', 'conversation')).toEqual({
+        kind: 'refused', reason: expect.stringMatching(locale === 'zh' ? /已释放/u : /disposed/u),
+      })
+      expect(calls()).toEqual([])
+    })
+  }
+
+  test('uses a fresh transcript after a cursor reset and matches duplicate live prompts in order', async () => {
+    const { cap, gateway, calls } = await fixture(true, {
+      getRewindHistory: () => ({
+        livePrompts: new Map([['user-one', { text: 'repeat', hasImages: false }], ['user-two', { text: 'repeat', hasImages: false }]]),
+        initialRowId: 1000,
+        initialCount: 2,
+      }),
+    })
+    gateway.onRpc('session.transcript', ({ cursor }) => cursor ? {
+      reset: true,
+      rows: [
+        { role: 'user', row_id: 50, text: ' repeat ' },
+        { role: 'assistant', row_id: 51, text: 'reply' },
+        { role: 'user', row_id: 52, display_kind: 'internal_notification', text: 'repeat' },
+        { role: 'system', row_id: 53, row_kind: 'compaction', text: 'summary' },
+        { role: 'user', row_id: 54, text: 'repeat' },
+      ],
+    } : { rows: [{ role: 'user', row_id: 1010, text: 'repeat' }], next_cursor: 'stale' })
+    gateway.onRpc('session.mutate', () => ({ branched_session_id: 'after-reset' }))
+    expect(await cap.rewind.rewind('user-two', 'conversation')).toEqual({
+      kind: 'rewound', session: { backendId: 'hermes', sessionId: 'after-reset' },
+    })
+    expect(calls()).toHaveLength(3)
+    expect(calls().at(-1)).toEqual([
+      'session.mutate', { operation: 'branch', payload: { through_message_id: 51 }, withGeneration: true },
+    ])
+  })
+
+  test('refuses the first identical live prompt when only the second was persisted', async () => {
+    const { cap, gateway, calls } = await fixture(true, {
+      getRewindHistory: () => ({
+        livePrompts: new Map([['user-one', { text: 'repeat', hasImages: false }], ['user-two', { text: 'repeat', hasImages: false }]]), initialRowId: 12, initialCount: 1,
+      }),
+    })
+    gateway.onRpc('session.transcript', () => ({ rows: [
+      { role: 'assistant', row_id: 12, text: 'previous' },
+      { role: 'user', row_id: 13, text: 'repeat' },
+    ] }))
+    gateway.onRpc('session.mutate', () => ({ branched_session_id: 'wrong-branch' }))
+    expect(await cap.rewind.rewind('user-one', 'conversation')).toMatchObject({ kind: 'refused' })
+    expect(calls().map(([method]) => method)).toEqual(['session.transcript'])
+  })
+
+  test('refuses ambiguous live prompt matches without branching', async () => {
+    const { cap, gateway, calls } = await fixture(true, {
+      getRewindHistory: () => ({ livePrompts: new Map([['user-live', { text: 'repeat', hasImages: false }]]), initialRowId: 12, initialCount: 1 }),
+    })
+    gateway.onRpc('session.transcript', () => ({ rows: [
+      { role: 'assistant', row_id: 12, text: 'previous' },
+      { role: 'user', row_id: 13, text: 'repeat' },
+      { role: 'user', row_id: 14, text: 'repeat' },
+    ] }))
+    expect(await cap.rewind.rewind('user-live', 'conversation')).toMatchObject({ kind: 'refused' })
+    expect(calls().map(([method]) => method)).toEqual(['session.transcript'])
+  })
+
+  test('does not mistake an earlier identical prompt for a missing live row after compaction', async () => {
+    const oldRows = [
+      { role: 'user', row_id: 11, text: 'before' },
+      { role: 'assistant', row_id: 12, text: 'reply' },
+      { role: 'user', row_id: 13, text: 'repeat' },
+    ]
+    const { cap, gateway, calls } = await fixture(true, {
+      getRewindHistory: () => ({
+        livePrompts: new Map([['user-live', { text: 'repeat', hasImages: false }]]), initialRowId: 30,
+        initialCount: 4, restoredMessages: oldRows,
+      }),
+    })
+    gateway.onRpc('session.transcript', () => ({ rows: oldRows }))
+    expect(await cap.rewind.rewind('user-live', 'conversation')).toMatchObject({ kind: 'refused' })
+    expect(calls().map(([method]) => method)).toEqual(['session.transcript'])
+  })
+
+  test('accepts a canonical restored index anchor and rejects a missing branch ID', async () => {
+    const { cap, gateway, calls } = await fixture()
+    gateway.onRpc('session.transcript', () => ({ rows: [
+      { role: 'user', row_id: 31, text: 'first' },
+      { role: 'assistant', row_id: 34, text: 'reply' },
+      { role: 'system', row_id: 36, row_kind: 'compaction', text: 'summary' },
+      { role: 'user', row_id: 40, text: 'second' },
+    ] }))
+    gateway.onRpc('session.mutate', () => ({ branched_session_id: ' ' }))
+    await expect(cap.rewind.rewind('hermes-msg-2', 'conversation')).rejects.toThrow('missing branched_session_id')
+    expect(calls().at(-1)).toEqual([
+      'session.mutate', { operation: 'branch', payload: { through_message_id: 34 }, withGeneration: true },
+    ])
+  })
+
+  for (const [label, marker] of [
+    ['hidden', { role: 'user', display_kind: 'hidden', text: 'scaffolding' }],
+    ['compaction', { role: 'system', row_kind: 'compaction', text: 'summary' }],
+  ] as const) {
+    test(`refuses legacy rewind when a ${label} row makes the branch count ambiguous`, async () => {
+      const { cap, gateway, calls, state } = await fixture(false)
+      state.locale = label === 'hidden' ? 'en' : 'zh'
+      gateway.onRpc('session.history', () => ({ messages: [
+        { role: 'user', text: 'previous' }, marker, { role: 'user', text: 'target' },
+      ] }))
+      gateway.onRpc('session.branch', () => ({ stored_session_id: 'wrong-branch' }))
+      expect(await cap.rewind.rewind('hermes-msg-2', 'conversation')).toEqual({
+        kind: 'refused', reason: expect.stringMatching(label === 'hidden' ? /branch count/u : /分支计数/u),
+      })
+      expect(calls().map(([name]) => name)).toEqual(['session.history'])
+    })
+  }
+
+  test('refuses legacy rewind when the gateway reports omitted history rows', async () => {
+    const { cap, gateway, calls } = await fixture(false)
+    gateway.onRpc('session.history', () => ({ count: 3, messages: [
+      { role: 'user', text: 'previous' }, { role: 'user', text: 'target' },
+    ] }))
+    gateway.onRpc('session.branch', () => ({ stored_session_id: 'wrong-branch' }))
+    expect(await cap.rewind.rewind('hermes-msg-1', 'conversation')).toEqual({
+      kind: 'refused', reason: expect.stringMatching(/branch count/u),
+    })
+    expect(calls().map(([name]) => name)).toEqual(['session.history'])
+  })
+
+  test('refuses legacy rewind when the read omits a visible message from the restored prefix', async () => {
+    const previous = { role: 'user', text: 'previous' }
+    const target = { role: 'user', text: 'target' }
+    const { cap, gateway, calls } = await fixture(false, {
+      getRewindHistory: () => ({
+        livePrompts: new Map(), initialRowId: 0, initialCount: 3,
+        restoredMessages: [previous, { role: 'assistant', text: 'archived reply' }, target],
+      }),
+    })
+    gateway.onRpc('session.history', () => ({ messages: [previous, target] }))
+    gateway.onRpc('session.branch', () => ({ stored_session_id: 'wrong-branch' }))
+    expect(await cap.rewind.rewind('hermes-msg-2', 'conversation')).toEqual({
+      kind: 'refused', reason: expect.stringMatching(/branch count/u),
+    })
+    expect(calls().map(([name]) => name)).toEqual(['session.history'])
+  })
+
+  test('uses the legacy branch projection when history includes a tool result', async () => {
+    const { cap, gateway, calls } = await fixture(false)
+    gateway.onRpc('session.history', () => ({ messages: [
+      { role: 'user', text: 'first' },
+      { role: 'assistant', text: 'reply' },
+      { role: 'tool', text: 'result' },
+      { role: 'user', text: 'second' },
+    ] }))
+    gateway.onRpc('session.branch', () => ({ session_id: 'legacy-child' }))
+    expect(await cap.rewind.rewind('hermes-msg-3', 'conversation')).toEqual({
+      kind: 'rewound', session: { backendId: 'hermes', sessionId: 'legacy-child' },
+    })
+    expect(calls().at(-1)).toEqual(['session.branch', { session_id: 'live', count: 2 }])
+    gateway.onRpc('session.branch', () => ({}))
+    await expect(cap.rewind.rewind('hermes-msg-3', 'conversation')).rejects.toThrow('missing stored_session_id or session_id')
   })
 })
 

@@ -16,6 +16,7 @@ const EXPECTED_PHASE3_CAPABILITIES = [
   'effort',
   'compact',
   'fork',
+  'rewind',
   'subagents',
   'transcript',
   'mcp',

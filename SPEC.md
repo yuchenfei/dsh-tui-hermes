@@ -13,14 +13,14 @@
 
 - **为何不选 `hermes acp`**：`hermes-gateway-v1` 是 Hermes 原生 TUI 与桌面端使用的协议，完整保留原生工具集（含 cron/messaging）、斜杠命令目录与分发（`commands.catalog` / `command.dispatch` / `slash.exec`）、`clarify` 交互表单、`session.steer`、`prompt.btw`、`subagent.*`、`session.transcript` / `session.history`、`model.options`、`mcp.servers.status`、`session.stats` / `session.context_breakdown`、`image.attach_bytes` 及多客户端共享附着。
 - **版本边界**：
-  - **v0.1（当前）**：15 项核心与 Hermes 原生能力、Canonical + Legacy 双模协议适配、离线目录、历史压缩节点回放与结构化工具卡片。
-  - **v0.2（规划）**：`rewind`（`rollback.list` / `rollback.restore` / `session.undo`，涉及工作区文件改写，单独作为里程碑验证）。
+  - **v0.1–v0.2**：15 项核心与 Hermes 原生能力、Canonical + Legacy 双模协议适配、离线目录、历史压缩节点回放、结构化工具卡片、`todo.write` 与子代理 `history` / 子通道工具对齐。
+  - **v0.3（当前）**：新增 `rewind` 对话回退能力（`session.mutate('branch')` / `session.branch` 在目标消息前非破坏性分叉；目录级文件快照回滚引导使用 Hermes 原生 `/rollback`）。
 
 ---
 
 ## 2. 27 项 Capability 矩阵
 
-`AgentSession.capabilities` 与 `dsh-plugin.json` 在 v0.1 对齐以下 15 项能力（外加 1 项 v0.2 规划与 11 项故意缺省项）：
+`AgentSession.capabilities` 与 `dsh-plugin.json` 当前对齐以下 16 项能力（外加 11 项故意缺省项）：
 
 | # | Capability | 状态 | Hermes 协议映射（Canonical / Legacy） | 说明 |
 | --- | --- | --- | --- | --- |
@@ -39,7 +39,7 @@
 | 13 | `commands` | **v0.1** | `commands.catalog` + `command.dispatch` / `slash.exec` + `skills.changed` | 过滤与 `dsh-TUI` 本地冲突的 68 项命令；`send`/`skill` 改写文本或直接回显 `command-output` |
 | 14 | `context` | **v0.1** | `session.stats` / `session.usage` + `session.context_breakdown` | `summary` 走 stats/usage，`full` 叠加 breakdown |
 | 15 | `diagnostics` | **v0.1** | `detect()` 缓存 + WS 连接池状态 | 为 `/doctor` 提供 Hermes 版本、profile、endpoint、epoch 与重连次数（中英本地化） |
-| 16 | `rewind` | **v0.2** | `rollback.list` / `rollback.diff` / `rollback.session_diff` / `rollback.restore` / `session.undo` | 对接 `rewind.preview` 与 `rewind.rewind`；涉及工作区文件回滚，延后至 v0.2 单独验证 |
+| 16 | `rewind` | **v0.3** | `session.transcript` / `session.history` + `session.mutate('branch')` / `session.branch` | 省略 `preview`，`conversation` 模式在所选用户消息前非破坏性分叉（支持历史与实时/排队消息，含首条消息、中断工具轮、压缩/重快照与 Legacy 计数校验）；`files` / `both` 返回本地化拒绝并引导使用 `/rollback` |
 | 17–27 | `pendingRetraction`, `modes`, `channels`, `init`, `tasks`, `color`, `account`, `auth`, `workingActivity`, `goals`, `native` | **不声明** | — | `native` 仅返回 `{}`；其余缺省由宿主优雅降级 |
 
 ---

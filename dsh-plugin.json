@@ -36,6 +36,7 @@
             "effort",
             "compact",
             "fork",
+            "rewind",
             "subagents",
             "transcript",
             "mcp",

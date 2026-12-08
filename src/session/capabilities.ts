@@ -31,6 +31,7 @@ import {
 } from '../hermes/rpc-types.js'
 import type { HermesGatewayClient } from '../hermes/ws-client.js'
 import { translateHermesHistory } from './history-translator.js'
+import { rewindHermesSession, type RewindHistory } from './rewind.js'
 import { presentHermesToolCall } from './tool-presentation.js'
 
 const subagentLane = (agentId: string): string => `hermes-subagent-${agentId}`
@@ -78,6 +79,7 @@ export interface HermesCapabilitiesDeps {
   readonly getExecutionGeneration: () => number | undefined
   readonly getAnchorRowId: (anchor: string) => number | undefined
   readonly getAnchorCount: (anchor: string) => number | undefined
+  readonly getRewindHistory: () => RewindHistory
   readonly getCurrentPendingItems: () => readonly PendingItem[]
   readonly isDelegationSettledInHistory: (taskId: string) => boolean
   readonly mutate: (
@@ -95,7 +97,7 @@ export interface HermesCapabilitiesDeps {
 }
 
 type HermesCapabilitySurface = Required<Pick<SessionCapabilities,
-  'models' | 'effort' | 'commands' | 'compact' | 'fork' | 'rename' | 'sideQuery'
+  'models' | 'effort' | 'commands' | 'compact' | 'fork' | 'rewind' | 'rename' | 'sideQuery'
   | 'subagents' | 'context' | 'mcp' | 'images' | 'diagnostics'
 >>
 
@@ -795,7 +797,10 @@ export function createHermesCapabilities(deps: HermesCapabilitiesDeps): HermesCa
   }
 
   return {
-    capability: { models, effort, commands, compact, fork, rename, sideQuery, subagents, context, mcp, images, diagnostics },
+    capability: {
+      models, effort, commands, compact, fork, rename, sideQuery, subagents, context, mcp, images, diagnostics,
+      rewind: { rewind: (anchor, mode) => rewindHermesSession(deps, anchor, mode) },
+    },
     tryDispatchSlashCommand, handleSkillsChanged, handleBtwComplete,
     handleSubagentEvent, hydrateSubagents, readSubagentTail, uploadInputImages, dispose,
   }

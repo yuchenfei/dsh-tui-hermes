@@ -71,7 +71,7 @@ export interface HistoryTranslationResult {
   readonly maxTurn: number
 }
 
-function messageText({ text, content }: Pick<TranscriptMessage, 'text' | 'content'>): string {
+export function messageText({ text, content }: Pick<TranscriptMessage, 'text' | 'content'>): string {
   if (typeof text === 'string') return text
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
