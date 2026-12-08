@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/yuchenfei/dsh-tui-hermes/compare/v0.2.0...v0.3.0) (2026-12-08)
+
+
+### Features
+
+* **rewind:** add conversation rewind via non-destructive branch-before-anchor ([26551ce](https://github.com/yuchenfei/dsh-tui-hermes/commit/26551ce0f2506c3b29b39e16e9a0006fcfdc647c))
+
 ## [0.2.0](https://github.com/yuchenfei/dsh-tui-hermes/compare/dsh-tui-hermes-v0.1.0...dsh-tui-hermes-v0.2.0) (2026-12-08)
 
 
