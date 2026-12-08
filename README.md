@@ -16,9 +16,10 @@ External [dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI) backend plugin (`tui.
 No Bun required — release tarballs ship the prebuilt pure-Node `dist/backend.js` bundle:
 
 ```bash
+VERSION="0.1.0" # x-release-please-version
 PROFILE_DIR="${DSH_HOME:-$HOME/.dsh}/profiles/dsh-tui"
 
-pnpm --dir "$PROFILE_DIR" add https://github.com/yuchenfei/dsh-tui-hermes/releases/download/v0.1.0/dsh-tui-hermes-0.1.0.tgz
+pnpm --dir "$PROFILE_DIR" add "https://github.com/yuchenfei/dsh-tui-hermes/releases/download/v${VERSION}/dsh-tui-hermes-${VERSION}.tgz"
 node -e '
   const fs = require("node:fs");
   const file = process.argv[1];
