@@ -48,14 +48,14 @@
 
 ### 3.1 Gateway 建连、握手与重连补洞
 
-- **Ticket 获取（[src/hermes/attach.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/hermes/attach.ts)）**：首连用 `hermes gateway attach --json --start`，断线重连用 `--recover`；按可恢复/不可恢复错误分级（CLI 缺失或配置损坏时停止指数退避）。`ticket`、`protocols` 与原始 attach JSON 严格脱敏，不得出现在日志、错误或诊断信息中。
-- **WS 握手与心跳（[src/hermes/ws-client.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/hermes/ws-client.ts)）**：建连后以 `runtime.describe` 协商 Canonical 能力（`-32601` 降级 Legacy），再声明 `client.capabilities({ server_requests: true })`；每 15s `gateway.ping`（45s 死连接超时），断线后指数退避并通过 `--recover` 换取新 ticket。
-- **补洞与重快照（[src/hermes/replay.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/hermes/replay.ts)）**：按会话追踪 `lastSeenSeq` 与 `epoch`；重连后走 `session.events.since` 补齐缺失事件（期间暂存实时帧防乱序）。遇到 `truncated: true`（Replay Ring 上限 64 会话）、`epoch` 变化、`session.replay_gap` 或挂起 `clarify` 需对齐时，回退全量 `session.resume` 并对账 `approval.pending` 与子代理状态。
-- **连接池清理（[src/hermes/pool.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/hermes/pool.ts)）**：`catalog` 与所有活动 `session` 复用同一连接池；`closeHermesGateway()` 幂等关闭本客户端 WS 连接与定时器。
+- **Ticket 获取（[src/hermes/attach.ts](src/hermes/attach.ts)）**：首连用 `hermes gateway attach --json --start`，断线重连用 `--recover`；按可恢复/不可恢复错误分级（CLI 缺失或配置损坏时停止指数退避）。`ticket`、`protocols` 与原始 attach JSON 严格脱敏，不得出现在日志、错误或诊断信息中。
+- **WS 握手与心跳（[src/hermes/ws-client.ts](src/hermes/ws-client.ts)）**：建连后以 `runtime.describe` 协商 Canonical 能力（`-32601` 降级 Legacy），再声明 `client.capabilities({ server_requests: true })`；每 15s `gateway.ping`（45s 死连接超时），断线后指数退避并通过 `--recover` 换取新 ticket。
+- **补洞与重快照（[src/hermes/replay.ts](src/hermes/replay.ts)）**：按会话追踪 `lastSeenSeq` 与 `epoch`；重连后走 `session.events.since` 补齐缺失事件（期间暂存实时帧防乱序）。遇到 `truncated: true`（Replay Ring 上限 64 会话）、`epoch` 变化、`session.replay_gap` 或挂起 `clarify` 需对齐时，回退全量 `session.resume` 并对账 `approval.pending` 与子代理状态。
+- **连接池清理（[src/hermes/pool.ts](src/hermes/pool.ts)）**：`catalog` 与所有活动 `session` 复用同一连接池；`closeHermesGateway()` 幂等关闭本客户端 WS 连接与定时器。
 
 ### 3.2 会话生命周期、`submit` 排序与事件翻译
 
-- **创建、恢复与释放（[src/session/session.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/session/session.ts)）**：
+- **创建、恢复与释放（[src/session/session.ts](src/session/session.ts)）**：
   - `session.create` / `session.resume` 始终传 `cwd` + `cwd_explicit: true`；`close_on_disconnect: false` 仅在 Legacy 网关或 Canonical 网关 `session_create.parameters` 显式声明时发送（Canonical 网关默认跨断连保活且会拒绝未声明的 `close_on_disconnect`）。
   - 仅当 Canonical 网关在创建契约中声明 `client_env` 时，才随 `session.create` 发送该字段；`session.resume` 沿用创建时冻结的策略。`terminal.client_env_passthrough` 只读用户 `config.yaml`，不合并托管配置、不展开 `${VAR}`、不回退到备份，配置目录与 profile 按 `resolveHermesHome` 解析。
   - Canonical 下历史恢复分页读取 `session.transcript`（上限 40 页）并按锚点将历史压缩节点插回快照时间线，同时保留 `snapshot.messages` 中的工具输出。
@@ -65,5 +65,5 @@
   - 非 `'steer'` 路径先经 `tryDispatchSlashCommand` 拦截非冲突 Hermes 原生斜杠命令；`'turn'` / `'followup'` 走 `prompt.submit`（后者 `queued: true`），`'steer'` 走 `session.steer`（`delivered === false` 返回 `{ accepted: false, dropped: true }`），`'now'` 先 `session.interrupt` 再 `prompt.submit`。
   - `prompt.submit` / `session.steer` RPC 往返期间暂存同批到达的会话事件（异常在 `finally` 安全释放），待本地输入登记后按原序回放，防止首轮提问与 `followup` 乱序或滞留。
 - **事件、工具卡片与目录**：
-  - 实时流（[src/session/event-translator.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/session/event-translator.ts)）与历史回放共用 [src/session/tool-presentation.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/session/tool-presentation.ts) 渲染路径，含 `<untrusted_tool_result>` 包装与逐页结构化错误；未知 wire 事件安全忽略。
-  - 离线目录（[src/catalog/catalog.ts](file:///Users/yuchenfei/Projects/dsh-tui-hermes/src/catalog/catalog.ts)）按 `scope.cwd` 优先查 `projects.for_cwd` + `projects.project_sessions`，失败或无匹配回退 `session.list`（含 cursor 环路保护）；`deleteAction: 'archive'`。
+  - 实时流（[src/session/event-translator.ts](src/session/event-translator.ts)）与历史回放共用 [src/session/tool-presentation.ts](src/session/tool-presentation.ts) 渲染路径，含 `<untrusted_tool_result>` 包装与逐页结构化错误；未知 wire 事件安全忽略。
+  - 离线目录（[src/catalog/catalog.ts](src/catalog/catalog.ts)）按 `scope.cwd` 优先查 `projects.for_cwd` + `projects.project_sessions`，失败或无匹配回退 `session.list`（含 cursor 环路保护）；`deleteAction: 'archive'`。

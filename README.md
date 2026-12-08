@@ -11,14 +11,47 @@ External [dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI) backend plugin (`tui.
 
 ## Installation & Usage
 
-Build the Node ESM bundle:
+### From GitHub Release (recommended)
+
+No Bun required — release tarballs ship the prebuilt pure-Node `dist/backend.js` bundle:
+
+```bash
+PROFILE_DIR="${DSH_HOME:-$HOME/.dsh}/profiles/dsh-tui"
+
+pnpm --dir "$PROFILE_DIR" add https://github.com/yuchenfei/dsh-tui-hermes/releases/download/v0.1.0/dsh-tui-hermes-0.1.0.tgz
+node -e '
+  const fs = require("node:fs");
+  const file = process.argv[1];
+  const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+  const bundles = (((pkg.dsh ??= {}).profile ??= {}).bundles ??= []);
+  if (!bundles.includes("dsh-tui-hermes")) bundles.push("dsh-tui-hermes");
+  fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+' "$PROFILE_DIR/package.json"
+```
+
+### From source (development)
 
 ```bash
 bun install
 bun run build
+
+PLUGIN_DIR="$(pwd)"
+PROFILE_DIR="${DSH_HOME:-$HOME/.dsh}/profiles/dsh-tui"
+
+pnpm --dir "$PROFILE_DIR" add "link:$PLUGIN_DIR"
+node -e '
+  const fs = require("node:fs");
+  const file = process.argv[1];
+  const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+  const bundles = (((pkg.dsh ??= {}).profile ??= {}).bundles ??= []);
+  if (!bundles.includes("dsh-tui-hermes")) bundles.push("dsh-tui-hermes");
+  fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+' "$PROFILE_DIR/package.json"
 ```
 
-Link or install into your `dsh-TUI` profile (`~/.dsh/profiles/dsh-tui/package.json`), adding `"dsh-tui-hermes"` to both `dependencies` and `dsh.profile.bundles`, then restart `dsh-tui`:
+### Usage
+
+Restart `dsh-tui` after installation:
 
 ```bash
 # Start directly with the Hermes backend
