@@ -19,6 +19,26 @@ const backgroundDispatch = (...subagentIds: string[]) => delegationResult({
 const batchHeader = '[ASYNC DELEGATION BATCH COMPLETE — deleg_e15a8990]'
 
 describe('Hermes history translation', () => {
+  test.each([
+    [{ status: 'queued' }, 'queued'],
+    [{ status: 'delivered' }, 'delivered'],
+    [{ error: 'Child finished' }, 'refused'],
+  ] as const)('replays steering with the original call identity (%j)', (result, state) => {
+    const args = { action: 'steer', subagent_id: 'child', message: 'Check the tests' }
+    const { events } = history.translateHermesHistory([
+      { role: 'assistant', timestamp: 1, tool_calls: [{ id: 'steer', function: { name: 'delegate_task', arguments: JSON.stringify(args) } }] },
+      { ...delegationResult(result, {}, 'steer'), timestamp: 2, content: `<untrusted_tool_result source="delegate_task">\nTool output.\n\n${JSON.stringify(result)}\n</untrusted_tool_result>` },
+      { ...delegationResult(result, args, 'result-only'), timestamp: 3 },
+    ], { now, sessionId: 'parent' })
+    expect(events.filter(e => e.type === 'agent.message').map(e => e.message)).toEqual([
+      { messageId: 'steer', via: 'parent-mediated', to: 'child', text: args.message, state: 'issued', observedAt: 1000, sourceRef: 'steer', parentSessionId: 'parent' },
+      { messageId: 'steer', via: 'parent-mediated', to: 'child', text: args.message, state, observedAt: 2000, sourceRef: 'steer', parentSessionId: 'parent' },
+      { messageId: 'result-only', via: 'parent-mediated', to: 'child', text: args.message, state: 'issued', observedAt: 3000, sourceRef: 'result-only', parentSessionId: 'parent' },
+      { messageId: 'result-only', via: 'parent-mediated', to: 'child', text: args.message, state, observedAt: 3000, sourceRef: 'result-only', parentSessionId: 'parent' },
+    ])
+    expect(events.some(e => e.type === 'subagent.start')).toBe(false)
+  })
+
   test('replays todo snapshots in order and clears the panel after cancellation', () => {
     const { events } = history.translateHermesHistory([
       { role: 'assistant', tool_calls: [{ id: 'first', function: { name: 'todo_list', arguments: '{}' } }] },
@@ -387,7 +407,7 @@ describe('Hermes history translation', () => {
       { role: 'system', text: 'Instructions' },
       { role: 'user', display_kind: 'hidden', text: 'Internal trigger' },
     ], { now })).toEqual({
-      events: [], anchorToRowId: new Map(), anchorToCount: new Map(), maxSeq: 0, maxTurn: 0,
+      events: [], anchorToRowId: new Map(), anchorToCount: new Map(), settledDelegationTasks: new Set(), maxSeq: 0, maxTurn: 0,
     })
   })
 })

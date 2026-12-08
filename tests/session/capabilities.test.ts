@@ -34,6 +34,7 @@ async function fixture(canonical = true, overrides: Partial<HermesCapabilitiesDe
     getAnchorRowId: anchor => anchor === 'anchor' ? 41 : undefined,
     getAnchorCount: anchor => anchor === 'anchor' ? 3 : undefined,
     getCurrentPendingItems: () => [{ id: 'pending', text: 'later', placement: 'followup' }],
+    isDelegationSettledInHistory: () => false,
     mutate: (operation, payload, options) => client.request('session.mutate', { operation, payload, ...options }),
     getDiagnosticsInfo: () => ({ profileId: 'profile-1', instanceId: 'instance-1', replayEpoch: 'replay-1', authorityEpoch: 5, reconnectCount: 2 }),
     ...overrides,
@@ -358,6 +359,45 @@ describe('side queries', () => {
 })
 
 describe('subagent capability', () => {
+  test('pages canonical child transcripts in chronological order with the gateway cursor', async () => {
+    const { controller, cap, gateway, calls } = await fixture()
+    controller.handleSubagentEvent('subagent.start', { subagent_id: 'child', parent_id: 'parent' })
+    gateway.onSubagentTranscript(params => ({
+      session_id: 'live', subagent_id: 'child', child_session_id: 'stored-child', available: true,
+      rows: params.cursor ? [{ role: 'assistant', row_id: 1, text: 'Earlier' }] : [
+        { role: 'user', row_id: 2, text: 'Goal' },
+        { role: 'assistant', row_id: 3, text: 'Checking', tool_calls: [{ id: 'read', name: 'read_file' }] },
+        { role: 'tool', row_id: 4, tool_call_id: 'read', text: 'File contents' },
+        { role: 'assistant', row_id: 5, text: 'Done' },
+      ],
+      running: !params.cursor, reset: !params.cursor, next_cursor: params.cursor ? null : 'older-page',
+    }))
+    expect(cap.subagents).toMatchObject({ messaging: 'parent-mediated', messagingTool: 'delegate_task' })
+    const page = await cap.subagents.history!('child')
+    expect(page).toMatchObject({ parentAgentId: 'parent', hasOlder: true, skippedFromStart: 0, sourceCursor: 'older-page' })
+    expect(page.events.map(event => event.type)).toEqual(['assistant.message', 'tool.call', 'tool.result', 'assistant.message'])
+    expect(page.events.map(event => 'text' in event ? event.text : 'blocks' in event ? event.blocks : null)).toEqual([
+      [{ type: 'text', text: 'Checking' }], null, expect.any(String), [{ type: 'text', text: 'Done' }],
+    ])
+    expect(page.uuids).toEqual(['hermes-row-2', 'hermes-row-3', 'hermes-row-4', 'hermes-row-5'])
+    const older = await cap.subagents.history!('child', { count: 600, skipFromStart: 0, sourceCursor: page.sourceCursor! })
+    expect(older).toMatchObject({ hasOlder: false, skippedFromStart: 0, uuids: ['hermes-row-1'] })
+    expect(older.sourceCursor).toBeUndefined()
+    expect(calls()).toEqual([
+      ['session.transcript', { session_id: 'live', subagent_id: 'child', order: 'latest', limit: 400 }],
+      ['session.transcript', { session_id: 'live', subagent_id: 'child', order: 'latest', limit: 500, cursor: 'older-page' }],
+    ])
+  })
+
+  test('rejects an unavailable child transcript and keeps history absent on legacy', async () => {
+    const { cap, gateway } = await fixture()
+    gateway.onSubagentTranscript(() => ({ session_id: 'live', rows: [], available: false }))
+    await expect(cap.subagents.history!('missing')).rejects.toThrow('unavailable')
+    const legacy = await fixture(false)
+    expect(legacy.cap.subagents.history).toBeUndefined()
+    expect(legacy.cap.subagents).toMatchObject({ messaging: 'parent-mediated', messagingTool: 'delegate_task' })
+  })
+
   test('hydrates active agents, deduplicates starts, and exposes interrupt and tail', async () => {
     const { controller, cap, gateway, calls, events } = await fixture()
     gateway.onRpc('subagent.list', () => ({ subagents: [
@@ -368,13 +408,12 @@ describe('subagent capability', () => {
     gateway.onRpc('subagent.interrupt', params => ({ subagent_id: params.subagent_id, found: params.subagent_id === 'running' }))
     const tail = { subagent_id: 'running', text: 'tail only', available: true }
     gateway.onRpc('subagent.tail', () => tail)
-    expect(Object.keys(cap.subagents)).toEqual(['interrupt'])
     await controller.hydrateSubagents()
     await controller.hydrateSubagents()
     controller.handleSubagentEvent('subagent.start', { subagent_id: 'running' })
     expect(events()).toEqual([
-      { type: 'subagent.start', agentId: 'queued', description: 'wait', background: false, time: 1234 },
-      { type: 'subagent.start', agentId: 'running', description: 'work', model: 'actual', depth: 2, parentAgentId: 'parent', background: false, time: 10_000 },
+      { type: 'subagent.start', agentId: 'queued', parentCallId: 'hermes-subagent-queued', description: 'wait', background: false, depth: 1, time: 1234 },
+      { type: 'subagent.start', agentId: 'running', parentCallId: 'hermes-subagent-running', description: 'work', model: 'actual', depth: 3, parentAgentId: 'parent', background: false, time: 10_000 },
     ])
     expect(await cap.subagents.interrupt('running')).toBe(true)
     expect(await cap.subagents.interrupt('missing')).toBe(false)
@@ -389,20 +428,38 @@ describe('subagent capability', () => {
 
   test('synthesizes start before first progress and maps completion status and usage', async () => {
     const { controller, events } = await fixture(false)
-    controller.handleSubagentEvent('subagent.spawn_requested', { subagent_id: 'spawned', goal: 'Spawn' })
-    controller.handleSubagentEvent('subagent.start', { subagent_id: 'spawned', goal: 'Spawn' })
-    controller.handleSubagentEvent('subagent.tool', { subagent_id: 'child', goal: 'Child', tool_name: 'read', tool_preview: 'reading' })
-    controller.handleSubagentEvent('subagent.thinking', { subagent_id: 'child', text: 'thinking' })
-    controller.handleSubagentEvent('subagent.progress', { subagent_id: 'child', summary: 'progress' })
+    controller.handleSubagentEvent('subagent.spawn_requested', { subagent_id: 'spawned', goal: 'Spawn', depth: 0 })
+    controller.handleSubagentEvent('subagent.start', { subagent_id: 'spawned', goal: 'Spawn', depth: 0 })
+    controller.handleSubagentEvent('subagent.thinking', { subagent_id: 'child', text: '(=^‥^=) watching the birds...' })
+    expect(events()).toHaveLength(1)
+    controller.handleSubagentEvent('subagent.tool', {
+      subagent_id: 'child', goal: 'Child', tool_name: 'read_file', tool_preview: 'README.md', tool_count: 1,
+    })
+    controller.handleSubagentEvent('subagent.tool', { subagent_id: 'spawned', tool_name: 'terminal', text: 'pwd', tool_count: 1 })
+    controller.handleSubagentEvent('subagent.thinking', { subagent_id: 'child', text: 'spinner', input_tokens: 0, tool_count: 1 })
+    controller.handleSubagentEvent('subagent.progress', { subagent_id: 'child', text: '🔀 [set 1] read_file' })
+    controller.handleSubagentEvent('subagent.progress', { subagent_id: 'child', text: '🔀 [set 2] read_file', tool_count: 2 })
     controller.handleSubagentEvent('subagent.complete', {
       subagent_id: 'child', status: 'completed', summary: 'Done', input_tokens: 12, output_tokens: 8, tool_count: 4, duration_seconds: 1.25,
     })
-    expect(events()).toEqual([
-      { type: 'subagent.start', agentId: 'spawned', description: 'Spawn', background: false, time: 1234 },
-      { type: 'subagent.start', agentId: 'child', description: 'Child', background: false, time: 1234 },
-      { type: 'subagent.progress', agentId: 'child', summary: 'reading', lastTool: 'read' },
-      { type: 'subagent.progress', agentId: 'child', summary: 'thinking' },
-      { type: 'subagent.progress', agentId: 'child', summary: 'progress' },
+    const [spawned, child] = events().filter(event => event.type === 'subagent.start')
+    expect(spawned).toMatchObject({ agentId: 'spawned', parentCallId: 'hermes-subagent-spawned', depth: 1 })
+    expect(child).toMatchObject({ agentId: 'child', parentCallId: 'hermes-subagent-child', description: 'Child', depth: 1 })
+    expect(events().map(event => event.type)).toEqual([
+      'subagent.start', 'subagent.start', 'tool.call', 'tool.result', 'subagent.progress',
+      'tool.call', 'tool.result', 'subagent.progress', 'subagent.progress', 'subagent.progress', 'subagent.end',
+    ])
+    const toolCalls = events().filter(event => event.type === 'tool.call')
+    const results = events().filter(event => event.type === 'tool.result')
+    expect(toolCalls[0]).toMatchObject({ name: 'read_file', parentCallId: child!.parentCallId, presentation: { title: 'Read README.md' } })
+    expect(toolCalls[1]).toMatchObject({ name: 'terminal', parentCallId: spawned!.parentCallId, presentation: { title: 'pwd' } })
+    expect(new Set(toolCalls.map(call => call.callId)).size).toBe(2)
+    expect(results.map(({ callId, parentCallId }) => [callId, parentCallId])).toEqual(toolCalls.map(({ callId, parentCallId }) => [callId, parentCallId]))
+    expect(events().filter(event => event.type === 'subagent.progress' || event.type === 'subagent.end')).toEqual([
+      { type: 'subagent.progress', agentId: 'child', lastTool: 'read_file', usage: { toolUses: 1 } },
+      { type: 'subagent.progress', agentId: 'spawned', lastTool: 'terminal', usage: { toolUses: 1 } },
+      { type: 'subagent.progress', agentId: 'child', usage: { input: 0, toolUses: 1 } },
+      { type: 'subagent.progress', agentId: 'child', usage: { toolUses: 2 } },
       { type: 'subagent.end', agentId: 'child', status: 'completed', summary: 'Done', usage: { input: 12, output: 8, toolUses: 4, durationMs: 1250 }, time: 1234 },
     ])
     for (const [status, expected] of [['interrupted', 'cancelled'], ['failed', 'failed'], ['error', 'failed'], ['timeout', 'failed'], ['other', 'unknown']]) {
@@ -423,6 +480,30 @@ describe('subagent capability', () => {
     expect(events().map(event => event.type)).toEqual(['subagent.end'])
   })
 
+  test('hydrates each failed delegation task only once and skips a live settlement', async () => {
+    const { controller, gateway, events } = await fixture()
+    const failure = { delegation_id: 'batch', status: 'failed', goal: 'Review' }
+    controller.handleSubagentEvent('subagent.start', { subagent_id: 'child', delegation_id: 'batch', task_index: 0 })
+    gateway.onRpc('subagent.list', () => {
+      if (!events().some(event => event.type === 'subagent.end')) {
+        controller.handleSubagentEvent('subagent.complete', { subagent_id: 'child', status: 'failed' })
+      }
+      return { subagents: [], delegations: [
+        { ...failure, task_index: 0, error: 'Already settled' },
+        { ...failure, task_index: 1, error: 'Spawn rejected', dispatched_at: 10, completed_at: 11 },
+        { ...failure, task_index: 2, goal: 'Verify', status: 'timeout', error: null },
+      ] }
+    })
+    await controller.hydrateSubagents()
+    await controller.hydrateSubagents()
+    expect(events().slice(2)).toEqual([
+      { type: 'subagent.start', agentId: 'batch-task-2', parentCallId: 'hermes-subagent-batch-task-2', description: 'Review', background: true, depth: 1, time: 10_000 },
+      { type: 'subagent.end', agentId: 'batch-task-2', status: 'failed', summary: 'Spawn rejected', time: 11_000 },
+      { type: 'subagent.start', agentId: 'batch-task-3', parentCallId: 'hermes-subagent-batch-task-3', description: 'Verify', background: true, depth: 1, time: 1234 },
+      { type: 'subagent.end', agentId: 'batch-task-3', status: 'failed', summary: 'timeout', time: 1234 },
+    ])
+  })
+
   test('retires active subagents that became terminal or disappeared during reconnect hydration', async () => {
     const { controller, gateway, events } = await fixture()
     controller.handleSubagentEvent('subagent.start', { subagent_id: 'sub-done', goal: 'Done task' })
@@ -440,6 +521,38 @@ describe('subagent capability', () => {
       { type: 'subagent.end', agentId: 'sub-done', status: 'completed', time: 1234 },
       { type: 'subagent.end', agentId: 'sub-gone', status: 'unknown', time: 1234 },
     ])
+  })
+
+  test('aligns stored subagent transcript tool callIds with live subagent.tool callIds to prevent duplicates', async () => {
+    const { cap, controller, gateway, events } = await fixture(true)
+    controller.handleSubagentEvent('subagent.tool', { subagent_id: 'sa-1', tool_name: 'skill_view', tool_preview: 'hermes', tool_count: 1 })
+    controller.handleSubagentEvent('subagent.tool', { subagent_id: 'sa-1', tool_name: 'terminal', tool_preview: 'rg foo', tool_count: 2 })
+    const liveCallIds = events().filter(ev => ev.type === 'tool.call').map(ev => ev.callId)
+    expect(liveCallIds).toHaveLength(2)
+
+    gateway.onRpc('session.transcript', () => ({
+      session_id: 'live',
+      subagent_id: 'sa-1',
+      available: true,
+      next_cursor: null,
+      rows: [
+        {
+          row_id: 1, role: 'assistant', content: '',
+          tool_calls: [
+            { id: 'llm-call-1', function: { name: 'skill_view', arguments: '{"name":"hermes"}' } },
+            { id: 'llm-call-2', function: { name: 'terminal', arguments: '{"command":"rg foo"}' } },
+          ],
+        },
+        { row_id: 2, role: 'tool', tool_call_id: 'llm-call-1', name: 'skill_view', content: '{"content":"ok"}' },
+        { row_id: 3, role: 'tool', tool_call_id: 'llm-call-2', name: 'terminal', content: '{"output":"hit","exit_code":0}' },
+      ],
+    }))
+
+    const page = await cap.subagents.history!('sa-1')
+    const historyCalls = page.events.filter(ev => ev.type === 'tool.call').map(ev => ev.callId)
+    const historyResults = page.events.filter(ev => ev.type === 'tool.result').map(ev => ev.callId)
+    expect(historyCalls).toEqual(liveCallIds)
+    expect(historyResults).toEqual(liveCallIds)
   })
 })
 

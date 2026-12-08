@@ -61,7 +61,7 @@ export function parseJsonObject(value: unknown): Rec | undefined {
   }
 }
 
-function parseToolResult(name: string, value: unknown): Rec | undefined {
+export function parseToolResult(name: string, value: unknown): Rec | undefined {
   const parsed = parseJsonObject(value)
   if (parsed !== undefined || typeof value !== 'string') return parsed
   const text = value.trim()

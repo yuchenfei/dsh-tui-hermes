@@ -852,6 +852,14 @@ export interface SessionHistoryResult {
   readonly messages: readonly TranscriptMessage[]
 }
 
+export interface StoredTranscriptParams {
+  readonly session_id: string
+  readonly subagent_id?: string
+  readonly cursor?: string
+  readonly limit?: number
+  readonly order?: 'oldest' | 'latest'
+}
+
 export interface StoredTranscriptResult {
   readonly session_id: string
   readonly rows: readonly TranscriptMessage[]
@@ -1121,9 +1129,19 @@ export interface SubagentSnapshot {
   readonly accepting_steer?: boolean | null
 }
 
+export interface FailedDelegation {
+  readonly delegation_id: string
+  readonly task_index: number
+  readonly status: string
+  readonly goal: string
+  readonly error?: string | null
+  readonly dispatched_at?: number | null
+  readonly completed_at?: number | null
+}
+
 export interface SubagentListResult {
   readonly subagents?: readonly SubagentSnapshot[] | null
-  readonly delegations?: readonly Record<string, unknown>[] | null
+  readonly delegations?: readonly FailedDelegation[] | null
 }
 
 export interface SubagentInterruptResult {
@@ -1151,6 +1169,7 @@ export interface SubagentEventPayload {
   readonly text?: string | null
   readonly summary?: string | null
   readonly tool_preview?: string | null
+  readonly output_tail?: readonly { readonly tool: string; readonly preview: string; readonly is_error: boolean }[] | null
   readonly depth?: number | null
   readonly tool_count?: number | null
   readonly input_tokens?: number | null

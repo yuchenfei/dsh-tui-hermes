@@ -13,6 +13,7 @@ import type {
   GatewayEventEnvelope,
   JsonRpcFrame,
   JsonRpcId,
+  StoredTranscriptResult,
 } from '../../src/hermes/rpc-types.js'
 import type { WebSocketConstructorLike, WebSocketLike } from '../../src/hermes/ws-client.js'
 
@@ -220,6 +221,16 @@ export class MockGateway {
 
   onRpc(method: string, handler: MockRpcHandler): void {
     this.rpcHandlers.set(method, handler)
+  }
+
+  onSubagentTranscript(handler: (params: Record<string, unknown>) => StoredTranscriptResult): void {
+    this.onRpc('session.transcript', params => {
+      if (!this.canonical) throw Object.assign(new Error('Method not found: session.transcript'), { code: -32601 })
+      if (typeof params.subagent_id !== 'string' || Object.hasOwn(params, 'child_session_id')) {
+        throw Object.assign(new Error('Expected subagent_id on session.transcript'), { code: -32602 })
+      }
+      return handler(params)
+    })
   }
 
   /** Simulates `attachHermesGateway(mode)` returning a single-use ticket grant. */

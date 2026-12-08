@@ -96,8 +96,7 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       expect([...runtimeCapabilities].sort()).toEqual([...declaredCapabilities].sort())
       expect(runtimeCapabilities).toHaveLength(15)
       expect(session.capabilities.native).toEqual({})
-      // Hard invariant: never fake subagents.history or read-write MCP mutations
-      expect(session.capabilities.subagents?.history).toBeUndefined()
+      expect(session.capabilities.subagents?.history).toBeFunction()
       expect(session.capabilities.mcp?.reconnect).toBeUndefined()
       expect(session.capabilities.mcp?.toggle).toBeUndefined()
       expect(session.ref).toEqual({ backendId: 'hermes', sessionId: 'stored-sess-1' })
@@ -190,6 +189,7 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       { kind: 'create', cwd: '/workspace/app' }, makeHost(), { lease, env: { PATH: '/usr/bin' } },
     )
     expect(client.isCanonical).toBe(false)
+    expect(created.capabilities.subagents?.history).toBeUndefined()
     const createCall = gateway.rpcCalls.find(c => c.method === 'session.create')
     expect(createCall?.params).toEqual({
       cwd: '/workspace/app',
@@ -931,6 +931,36 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
 })
 
 describe('openHermesSession — Phase 3 capabilities & history integration', () => {
+  test('skips failure ledger entries already settled in the resume transcript', async () => {
+    const { gateway, client, lease } = makeHarness({ canonical: true })
+    gateway.onRpc('session.resume', () => ({
+      session_id: 'live-resume-1', stored_session_id: 'stored-resume-1', subscription_id: 'sub-r1',
+      display_messages: [
+        { role: 'tool', name: 'delegate_task', tool_call_id: 'spawn', content: JSON.stringify({
+          status: 'dispatched', mode: 'background', delegation_id: 'batch', subagent_ids: ['child'], goals: ['Review'],
+        }) },
+        { role: 'user', text: '[ASYNC DELEGATION BATCH COMPLETE — batch]\n--- ✗ TASK 1/1: Review  (status=failed) ---\nTool failed' },
+      ],
+    }))
+    gateway.onRpc('subagent.list', () => ({ subagents: [], delegations: [
+      { delegation_id: 'batch', task_index: 0, status: 'failed', goal: 'Review', error: 'Tool failed' },
+      { delegation_id: 'other', task_index: 0, status: 'failed', goal: 'Verify', error: 'Spawn failed' },
+    ] }))
+    gateway.onRpc('session.detach', () => ({ detached: true }))
+    const session = await openHermesSession({ kind: 'resume', sessionId: 'stored-resume-1' }, makeHost(), { lease })
+    try {
+      const live: AgentEvent[] = []
+      session.subscribe(events => live.push(...events))
+      const history = await session.history()
+      await waitFor(() => live.some(event => event.type === 'subagent.end'))
+      const failures = [...history, ...live].filter(event => event.type === 'subagent.end')
+      expect(failures.map(event => [event.agentId, event.status])).toEqual([['child', 'failed'], ['other-task-1', 'failed']])
+    } finally {
+      await session.dispose()
+      await client.close()
+    }
+  })
+
   test('restores stored compaction checkpoints between resume messages across transcript pages', async () => {
     const { gateway, client, lease } = makeHarness({
       canonical: true,

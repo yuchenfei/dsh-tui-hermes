@@ -403,6 +403,7 @@ export async function openHermesSession(
   })
 
   const transcriptPager = createHermesTranscriptPager([])
+  let settledDelegationTasks: ReadonlySet<string> = new Set()
 
   const applyTranslatedHistory = (
     messages: readonly TranscriptMessage[],
@@ -413,6 +414,7 @@ export async function openHermesSession(
     anchorToCount = translated.anchorToCount
     translator.seedCounters(translated.maxSeq, translated.maxTurn)
     transcriptPager.replace(translated.events)
+    settledDelegationTasks = translated.settledDelegationTasks
     return transcriptPager.initialSlice()
   }
 
@@ -555,6 +557,7 @@ export async function openHermesSession(
     getAnchorRowId: anchor => anchorToRowId.get(anchor),
     getAnchorCount: anchor => anchorToCount.get(anchor),
     getCurrentPendingItems: currentPendingItems,
+    isDelegationSettledInHistory: taskId => settledDelegationTasks.has(taskId),
     mutate,
     getDiagnosticsInfo: () => ({
       ...(client.endpoint?.profile_id !== undefined ? { profileId: client.endpoint.profile_id } : {}),

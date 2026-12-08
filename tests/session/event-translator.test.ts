@@ -24,6 +24,33 @@ function batch(wake: TranslatedBatch['wake'], ...events: AgentEvent[]): Translat
 }
 
 describe('Hermes event translator', () => {
+  test.each([
+    [{ result: { status: 'queued', subagent_id: 'child' } }, 'queued'],
+    [{ result_text: '{"status":"delivered","subagent_id":"child"}' }, 'delivered'],
+    [{ result: { error: 'Child finished' } }, 'refused'],
+    [{ is_error: true }, 'refused'],
+  ] as const)('observes delegate_task steering through the parent (%j)', (completion, state) => {
+    const { send } = setup()
+    const args = { action: 'steer', subagent_id: 'child', message: 'Check the tests' }
+    const message = {
+      messageId: 'steer-1', via: 'parent-mediated', to: 'child', text: 'Check the tests',
+      sourceRef: 'steer-1', parentSessionId: 'session-1', observedAt: TIME,
+    } as const
+    expect(send('tool.start', { tool_id: 'steer-1', name: 'delegate_task', args_text: JSON.stringify(args) }).events)
+      .toContainEqual({ type: 'agent.message', message: { ...message, state: 'issued' } })
+    expect(send('tool.complete', { tool_id: 'steer-1', ...completion }).events)
+      .toContainEqual({ type: 'agent.message', message: { ...message, state } })
+  })
+
+  test('leaves steering at issued when no outcome is reported and ignores other tool actions', () => {
+    const { send } = setup()
+    const args = { action: 'steer', subagent_id: 'child', message: 'Check the tests' }
+    send('tool.start', { tool_id: 'steer-unknown', name: 'delegate_task', args })
+    expect(send('tool.complete', { tool_id: 'steer-unknown', result: {} }).events.some(e => e.type === 'agent.message')).toBe(false)
+    const stop = send('tool.start', { tool_id: 'stop', name: 'delegate_task', args: { ...args, action: 'stop' } })
+    expect(stop.events.some(e => e.type === 'agent.message')).toBe(false)
+  })
+
   test('applies live todo snapshots without opening a turn', () => {
     const { send, translator } = setup()
     expect(send('todo.updated', { revision: 1, todos: [{ content: 'Review', status: 'pending' }] })).toEqual(

@@ -7,6 +7,7 @@ import type {
   NoticePayload, SessionLiveInfo, SessionTitlePayload, SessionUsagePayload, StatusUpdatePayload,
   StreamDeltaPayload, ToolCompletePayload, ToolProgressPayload, ToolStartPayload,
 } from '../hermes/rpc-types.js'
+import { observeSteeringMessage } from './steering-message.js'
 import { extractHermesTodoItems, presentHermesToolCall, presentHermesToolResult } from './tool-presentation.js'
 
 export interface EventTranslatorOptions {
@@ -410,6 +411,10 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
           type: 'tool.call', seq: nextSeq(), anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time,
           ...(presentation === undefined ? {} : { presentation }),
         })
+        if (name === 'delegate_task') {
+          const message = observeSteeringMessage(callId, rawArgs, time, options.sessionId)
+          if (message) events.push(message)
+        }
         return batch('sync')
       }
       case 'tool.progress': {
@@ -460,6 +465,12 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
           const items = extractHermesTodoItems(tool.result) ?? extractHermesTodoItems(tool.result_text)
             ?? extractHermesTodoItems(payload)
           if (items !== undefined) events.push({ type: 'todo.write', items })
+        }
+        if (name === 'delegate_task') {
+          const message = observeSteeringMessage(callId, open?.args ?? tool.args, time, options.sessionId, {
+            isError: presented.isError, result: tool.result, resultText: tool.result_text,
+          })
+          if (message) events.push(message)
         }
         if (open?.subagent && presented.errorText !== undefined) {
           events.push({ type: 'notice', level: 'error', text: presented.errorText, callId })

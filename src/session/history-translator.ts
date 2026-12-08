@@ -1,5 +1,6 @@
 import type { AgentEvent, AssistantBlock, SessionCapabilities } from '../contracts/dsh-tui.js'
 import { transcriptNotificationKind, type TranscriptMessage } from '../hermes/rpc-types.js'
+import { observeSteeringMessage } from './steering-message.js'
 import {
   asRecord, extractHermesTodoItems, nonEmptyStr, parseJsonObject, presentHermesToolCall, presentHermesToolResult,
   type PresentedToolResult,
@@ -65,6 +66,7 @@ export interface HistoryTranslationResult {
   readonly events: readonly AgentEvent[]
   readonly anchorToRowId: ReadonlyMap<string, number>
   readonly anchorToCount: ReadonlyMap<string, number>
+  readonly settledDelegationTasks: ReadonlySet<string>
   readonly maxSeq: number
   readonly maxTurn: number
 }
@@ -160,6 +162,7 @@ export function translateHermesHistory(
   const anchorToCount = new Map<string, number>()
   const toolCalls = new Map<string, { readonly name: string; readonly args: unknown }>()
   const delegationsById = new Map<string, string[]>()
+  const settledDelegationTasks = new Set<string>()
   const openSubagents = new Set<string>()
   const rawToolText = new Map<string, string>()
   for (const message of options?.rawMessages ?? []) {
@@ -215,6 +218,10 @@ export function translateHermesHistory(
       type: 'tool.call', seq: ++seq, anchor: `tool-${callId}`, turn, step, callId, name, argsJson, time,
       ...(presentation === undefined ? {} : { presentation }),
     })
+    if (name === 'delegate_task') {
+      const message = observeSteeringMessage(callId, args, time, options?.sessionId)
+      if (message) events.push(message)
+    }
   }
 
   function emitDelegationResult(callId: string, rawArgs: unknown, text: string, presented: PresentedToolResult, time: number): void {
@@ -277,7 +284,9 @@ export function translateHermesHistory(
       if (!openSubagents.delete(agentId)) {
         events.push({ type: 'subagent.start', agentId, description: task.goal || agentId, background: true, depth: 1, time })
       }
-      events.push({ type: 'subagent.end', agentId, time, ...subagentOutcome(task.status, task.summary, task.seconds) })
+      const outcome = subagentOutcome(task.status, task.summary, task.seconds)
+      if (delegationId && outcome.status !== 'unknown') settledDelegationTasks.add(`${delegationId}-task-${task.index}`)
+      events.push({ type: 'subagent.end', agentId, time, ...outcome })
     }
     return tasks.length
   }
@@ -352,7 +361,13 @@ export function translateHermesHistory(
         const items = extractHermesTodoItems(toolText)
         if (items !== undefined) events.push({ type: 'todo.write', items })
       }
-      if (name === 'delegate_task') emitDelegationResult(callId, args, toolText, presented, time)
+      if (name === 'delegate_task') {
+        const steering = observeSteeringMessage(callId, args, time, options?.sessionId, {
+          isError: presented.isError, result: toolText,
+        })
+        if (steering) events.push(steering)
+        emitDelegationResult(callId, args, toolText, presented, time)
+      }
     } else if (role === 'user') {
       const kind = transcriptNotificationKind(message.display_kind, text)
       const displayText = nonEmptyStr(message.display_metadata?.display_text)?.trim()
@@ -416,7 +431,7 @@ export function translateHermesHistory(
   for (const agentId of openSubagents) {
     events.push({ type: 'subagent.end', agentId, status: 'unknown', time: lastTime })
   }
-  return { events, anchorToRowId, anchorToCount, maxSeq: seq, maxTurn: turn }
+  return { events, anchorToRowId, anchorToCount, settledDelegationTasks, maxSeq: seq, maxTurn: turn }
 }
 
 export interface HermesTranscriptPager {

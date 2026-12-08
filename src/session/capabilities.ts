@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 import { extname } from 'node:path'
 import type {
   AgentEvent, AgentEventMeta, AgentInput, BackendLocale, CommandInfo, ImageLimitsView,
-  ImageRef, ModelOption, PendingItem, SessionCapabilities, SubagentUsage,
+  ImageRef, ModelOption, PendingItem, SessionCapabilities, SubagentTranscriptPage, SubagentTranscriptWindow, SubagentUsage,
 } from '../contracts/dsh-tui.js'
 import {
   isMethodNotFoundError,
@@ -21,6 +21,8 @@ import {
   type SessionMutateResult,
   type SessionStatsResult,
   type SlashExecResult,
+  type StoredTranscriptParams,
+  type StoredTranscriptResult,
   type SubagentEventPayload,
   type SubagentListResult,
   type SubagentSnapshot,
@@ -28,6 +30,10 @@ import {
   type SubagentTailResult,
 } from '../hermes/rpc-types.js'
 import type { HermesGatewayClient } from '../hermes/ws-client.js'
+import { translateHermesHistory } from './history-translator.js'
+import { presentHermesToolCall } from './tool-presentation.js'
+
+const subagentLane = (agentId: string): string => `hermes-subagent-${agentId}`
 
 export const HERMES_IMAGE_LIMITS: ImageLimitsView = {
   mediaTypes: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
@@ -73,6 +79,7 @@ export interface HermesCapabilitiesDeps {
   readonly getAnchorRowId: (anchor: string) => number | undefined
   readonly getAnchorCount: (anchor: string) => number | undefined
   readonly getCurrentPendingItems: () => readonly PendingItem[]
+  readonly isDelegationSettledInHistory: (taskId: string) => boolean
   readonly mutate: (
     operation: string,
     payload: Record<string, unknown>,
@@ -463,14 +470,68 @@ export function createHermesCapabilities(deps: HermesCapabilitiesDeps): HermesCa
   }
 
   const activeSubagents = new Set<string>()
+  const settledSubagents = new Set<string>()
+  const subagentParents = new Map<string, string>()
+  const delegationAgents = new Map<string, string>()
+  const liveSubagentTools = new Map<string, { readonly callId: string; readonly name: string }[]>()
   let completedDuringHydration: Set<string> | undefined
   let hydrationFlight: Promise<void> | undefined
 
   const subagents: HermesCapabilitySurface['subagents'] = {
+    messaging: 'parent-mediated',
+    messagingTool: 'delegate_task',
     async interrupt(agentId) {
       const result = await client.request<SubagentInterruptResult>('subagent.interrupt', { ...session, subagent_id: agentId })
       return result.found === true
     },
+    ...(client.isCanonical ? { history: readSubagentHistory } : {}),
+  }
+
+  /** Align stored tool callIds with synthetic live `subagent.tool` callIds so
+   *  dsh-TUI's `mergeLiveWindow` pairs them instead of appending duplicates. */
+  function alignLiveToolCallIds(agentId: string, leafEvents: readonly AgentEvent[]): AgentEvent[] {
+    const live = liveSubagentTools.get(agentId)
+    if (!live || live.length === 0) return [...leafEvents]
+    const remap = new Map<string, string>()
+    let cursor = 0
+    for (const event of leafEvents) {
+      if (event.type !== 'tool.call') continue
+      for (let i = cursor; i < live.length; i += 1) {
+        if (live[i]!.name === event.name) {
+          remap.set(event.callId, live[i]!.callId)
+          cursor = i + 1
+          break
+        }
+      }
+    }
+    if (remap.size === 0) return [...leafEvents]
+    return leafEvents.map(event => {
+      if (event.type === 'tool.call' || event.type === 'tool.result') {
+        const mapped = remap.get(event.callId)
+        if (mapped !== undefined) return { ...event, callId: mapped }
+      }
+      return event
+    })
+  }
+
+  async function readSubagentHistory(agentId: string, window?: SubagentTranscriptWindow): Promise<SubagentTranscriptPage> {
+    const params = {
+      ...session, subagent_id: agentId, order: 'latest', limit: Math.min(window?.count ?? 400, 500),
+      ...(window?.sourceCursor ? { cursor: window.sourceCursor } : {}),
+    } satisfies StoredTranscriptParams
+    const page = await client.request<StoredTranscriptResult>('session.transcript', params)
+    if (page.available === false) throw new Error('Hermes subagent transcript is unavailable')
+    const { events } = translateHermesHistory(page.rows, { cwd: deps.cwd, now: deps.now })
+    const leafEvents = events.filter(event => event.type === 'assistant.message' || event.type === 'tool.call' || event.type === 'tool.result')
+    const cursor = page.next_cursor || undefined
+    return {
+      events: window?.sourceCursor ? leafEvents : alignLiveToolCallIds(agentId, leafEvents),
+      parentAgentId: subagentParents.get(agentId) ?? null,
+      uuids: page.rows.flatMap(row => row.row_id == null ? [] : [`hermes-row-${row.row_id}`]),
+      hasOlder: cursor !== undefined,
+      skippedFromStart: 0,
+      ...(cursor === undefined ? {} : { sourceCursor: cursor }),
+    }
   }
 
   function readSubagentTail(agentId: string): Promise<SubagentTailResult> {
@@ -478,13 +539,14 @@ export function createHermesCapabilities(deps: HermesCapabilitiesDeps): HermesCa
   }
 
   function recordSubagentStart(agentId: string, details: SubagentEventPayload | SubagentSnapshot, time: number): AgentEvent | undefined {
+    if (details.parent_id) subagentParents.set(agentId, details.parent_id)
     if (activeSubagents.has(agentId)) return undefined
     activeSubagents.add(agentId)
     return {
-      type: 'subagent.start', agentId, description: details.goal || agentId, background: false, time,
+      type: 'subagent.start', agentId, parentCallId: subagentLane(agentId),
+      description: details.goal || agentId, background: false, time, depth: (details.depth ?? 0) + 1,
       ...(details.parent_id ? { parentAgentId: details.parent_id } : {}),
       ...(details.model ? { model: details.model } : {}),
-      ...(details.depth != null ? { depth: details.depth } : {}),
     }
   }
 
@@ -520,16 +582,31 @@ export function createHermesCapabilities(deps: HermesCapabilitiesDeps): HermesCa
         if (event) events.push(event)
       }
 
+      for (const failure of result.delegations ?? []) {
+        const taskId = `${failure.delegation_id}-task-${failure.task_index + 1}`
+        const agentId = delegationAgents.get(taskId) ?? taskId
+        if (settledSubagents.has(agentId) || liveIds.has(agentId) || deps.isDelegationSettledInHistory(taskId)) continue
+        settledSubagents.add(agentId)
+        if (!activeSubagents.delete(agentId)) {
+          events.push({
+            type: 'subagent.start', agentId, parentCallId: subagentLane(agentId), background: true, depth: 1,
+            description: failure.goal || agentId,
+            time: failure.dispatched_at != null ? failure.dispatched_at * 1000 : nowTime,
+          })
+        }
+        events.push({
+          type: 'subagent.end', agentId, status: 'failed', summary: failure.error || failure.status,
+          time: failure.completed_at != null ? failure.completed_at * 1000 : nowTime,
+        })
+      }
+
       for (const agentId of [...activeSubagents]) {
         if (liveIds.has(agentId) || completed.has(agentId)) continue
         activeSubagents.delete(agentId)
         const snapshot = byId.get(agentId)
-        events.push({
-          type: 'subagent.end',
-          agentId,
-          status: snapshot ? mapTerminalSubagentStatus(snapshot.status) : 'unknown',
-          time: nowTime,
-        })
+        const status = mapTerminalSubagentStatus(snapshot?.status)
+        if (status !== 'unknown') settledSubagents.add(agentId)
+        events.push({ type: 'subagent.end', agentId, status, time: nowTime })
       }
 
       if (events.length) deps.emit(events)
@@ -545,6 +622,10 @@ export function createHermesCapabilities(deps: HermesCapabilitiesDeps): HermesCa
     const payload = raw as SubagentEventPayload
     const agentId = payload.subagent_id
     if (typeof agentId !== 'string' || !agentId) return
+    if (payload.delegation_id && payload.task_index != null) {
+      const taskId = `${payload.delegation_id}-task-${payload.task_index + 1}`
+      delegationAgents.set(taskId, agentId)
+    }
     if (type === 'subagent.spawn_requested' || type === 'subagent.start') {
       const event = recordSubagentStart(agentId, payload, deps.now())
       if (event) deps.emit([event])
@@ -558,21 +639,46 @@ export function createHermesCapabilities(deps: HermesCapabilitiesDeps): HermesCa
       ...(payload.tool_count != null ? { toolUses: payload.tool_count } : {}),
       ...(payload.duration_seconds != null ? { durationMs: Math.round(payload.duration_seconds * 1000) } : {}),
     }
-    const details = { ...(summary ? { summary } : {}), ...(Object.keys(usage).length ? { usage } : {}) }
+    const reportedUsage = Object.keys(usage).length ? { usage } : {}
 
     if (type === 'subagent.complete') {
       activeSubagents.delete(agentId)
+      settledSubagents.add(agentId)
       completedDuringHydration?.add(agentId)
       const status = mapTerminalSubagentStatus(payload.status)
-      deps.emit([{ type: 'subagent.end', agentId, status, ...details, time: deps.now() }])
+      deps.emit([{ type: 'subagent.end', agentId, status, ...(summary ? { summary } : {}), ...reportedUsage, time: deps.now() }])
       return
     }
+    if (type === 'subagent.thinking' && !reportedUsage.usage) return
     if (type === 'subagent.progress' || type === 'subagent.thinking' || type === 'subagent.tool') {
-      const start = recordSubagentStart(agentId, payload, deps.now())
-      deps.emit([
-        ...(start ? [start] : []),
-        { type: 'subagent.progress', agentId, ...details, ...(payload.tool_name ? { lastTool: payload.tool_name } : {}) },
-      ], start ? 'sync' : 'frame')
+      const time = deps.now()
+      const start = recordSubagentStart(agentId, payload, time)
+      const events = start ? [start] : []
+      const name = type === 'subagent.thinking' ? undefined : payload.tool_name
+      if (type === 'subagent.tool' && name) {
+        const context = payload.tool_preview || payload.text
+        const presentation = presentHermesToolCall(name, undefined, { cwd: deps.cwd, context })
+        const parentCallId = subagentLane(agentId)
+        const seq = deps.nextSeq()
+        const callId = `${parentCallId}-tool-${seq}`
+        const recorded = liveSubagentTools.get(agentId)
+        if (recorded) recorded.push({ callId, name })
+        else liveSubagentTools.set(agentId, [{ callId, name }])
+        const tool = { turn: 0, step: 0, callId, parentCallId, time }
+        // The live frame reports a tool start and preview. The result body is in the stored transcript.
+        events.push({
+          ...tool, type: 'tool.call', seq, name, argsJson: '{}',
+          ...(presentation === undefined ? {} : { presentation }),
+        }, {
+          ...tool, type: 'tool.result', seq: deps.nextSeq(), isError: false, text: '', content: [],
+        })
+      }
+      if (type === 'subagent.progress' && !reportedUsage.usage && !name && !start) return
+      events.push({
+        type: 'subagent.progress', agentId, ...reportedUsage,
+        ...(name ? { lastTool: name } : {}),
+      })
+      deps.emit(events, start ? 'sync' : 'frame')
     }
   }
 
@@ -682,6 +788,10 @@ export function createHermesCapabilities(deps: HermesCapabilitiesDeps): HermesCa
     disposed = true
     for (const cancel of cancelQueries) cancel()
     activeSubagents.clear()
+    settledSubagents.clear()
+    subagentParents.clear()
+    delegationAgents.clear()
+    liveSubagentTools.clear()
   }
 
   return {

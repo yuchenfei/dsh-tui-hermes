@@ -30,7 +30,7 @@
 | 4 | `effort` | **v0.1** | `session.create(reasoning_effort)` + `session.mutate('reasoning')` / `config.set('reasoning')` | 暴露支持档位（支持中英本地化），发射 `effort.changed` |
 | 5 | `compact` | **v0.1** | `session.mutate('compress')` / `session.compress` | 发射 `compaction.start` / `compaction.end`，处理 `noop` / `refused_would_grow` / `aborted` 并同步 `context.usage` |
 | 6 | `fork` | **v0.1** | `session.mutate('branch')` / `session.branch` | 支持按锚点分叉，返回新 `AgentSessionRef` |
-| 7 | `subagents` | **v0.1**（`v0.1.1` 补全） | `subagent.list` / `subagent.interrupt` / `subagent.tail` + `subagent.*` 事件 | 已接入列表对账、中断与终态回收；`v0.1.1` 待补：`subagents.history`（Hermes `SubagentSnapshot.child_session_id` + `session.transcript`）、`subagent.text`、`background`/`parentAgentId`/`parentCallId`/`model`/`depth` 透传、`subagents.messaging`（`delegate_task`）与 `delegations` 失败记录 |
+| 7 | `subagents` | **v0.1** | `subagent.list` / `subagent.interrupt` / `session.transcript(subagent_id)` + `subagent.*` 事件 | Canonical 暴露 `subagents.history`（游标分页读取子代理持久会话）；每子代理独立 `parentCallId` 通道发射子 lane `tool.call`/`tool.result`；过滤 `subagent.thinking` spinner 文本；支持 `messaging: 'parent-mediated'`（`delegate_task`）与 `delegations` 失败记录补录 |
 | 8 | `transcript` | **v0.1** | `session.resume` 快照 + `session.transcript`（分页） / `session.history` | 客户端提供 `record()` / `hasOlder()` / `older()` 窗口分页与历史压缩节点拼接 |
 | 9 | `mcp` | **v0.1** | `mcp.servers.status({})` | 只读展示各 Server 状态（不传不透明 `profile_id`，由认证连接自动绑定当前 profile） |
 | 10 | `sideQuery` | **v0.1** | `prompt.btw` + 事件 `btw.complete` | 关联 `task_id`（含早到缓冲）并支持 `AbortSignal`，不污染主 transcript |
@@ -56,7 +56,7 @@
 | `delegate_task`（`spawn`） | **已支持** | 调用侧返回 `{ card: 'subagent' }` 抑制卡，交由子代理视图承载 |
 | `skill_manage` / `memory` / `delegate_task`（非 `spawn`） | **已支持** | 含批量/单操作标题与可读结果/审批暂存/错误格式化，不回退原始 JSON |
 | `todo_list` → `todo.write` | **已支持** | 调用返回 `{ card: 'todo' }` 抑制卡；实时（`todo.updated` 与 `tool.complete` 回退）与历史回放均发射 `todo.write`（过滤 `cancelled`，空列表清空面板） |
-| `delegate_task(steer)` → `agent.message` | **待接入（`v0.1.1`）** | 尚未将父→子引导动作映射为 `agent.message` 中继事件 |
+| `delegate_task(steer)` → `agent.message` | **已支持** | 实时流与历史回放均将父→子引导映射为 `agent.message`（`issued` → `queued` / `delivered` / `refused`） |
 | 其余工具（`cronjob_manage`、`process_manage`、`session_search`、`browser_*`、`mcp__*`） | **通用兜底** | `generic` 标题 + 原始文本/JSON 输出 |
 
 ---

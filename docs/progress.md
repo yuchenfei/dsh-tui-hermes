@@ -2,10 +2,8 @@
 
 ## Current State
 
-- **Active Phase**: **v0.1.1 开发中**（Task 1 工具卡片与 `todo.write` 已完成；待做 Task 2 `subagents` 对齐补全）
-- **Next Action**:
-  1. **v0.1.1 — Task 2 `subagents` 对齐补全**：接入 `subagents.history`（`child_session_id` + `session.transcript`）、补齐 `subagent.text`、`background`/`parentAgentId`/`parentCallId`/`model`/`depth` 透传、`subagents.messaging`（`delegate_task`）与 `delegations` 失败记录；
-  2. **v0.2.0 — `rewind`**：按 [SPEC.md](../SPEC.md) 对接 `rollback.list` / `rollback.diff` / `rollback.session_diff` / `rollback.restore` / `session.undo`。
+- **Active Phase**: **v0.1.1** 已完成 Task 1 工具卡片与 `todo.write`，以及 Task 2 子代理对齐。
+- **Next Action**: 用真实 dsh-TUI 会话验证子代理历史分页、工具明细与计数、Output 和父代理转达消息。随后按 [SPEC.md](../SPEC.md) 开始 v0.2.0 `rewind`，先核对 `rollback.list` / `rollback.diff` / `rollback.session_diff` / `rollback.restore` / `session.undo` 的网关契约。
 - **Local Host (`DSH_TUI_DIR`)**: `../dsh-TUI`（`@deepseek-harness-tui/dsh-tui@0.20.2`，含 `vendor/dsh-std` 子模块与完整 `pnpm install` 构建产物）
 - **Blockers**: 无
 
@@ -13,4 +11,5 @@
 
 ## Verification Snapshot
 
-- `bun run check`、`bun run verify:admission`、`git diff --check` 通过；`dist/backend.js` 已重建。
+- `bun run check` 通过，453 项测试通过，0 项失败。`dist/backend.js` 已重建并通过 Node ESM 检查。
+- `bun run verify:admission` 与 `git diff --check` 通过。
