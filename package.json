@@ -4,6 +4,10 @@
   "description": "External dsh-TUI backend plugin driving local Hermes Agent over hermes-gateway-v1",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yuchenfei/dsh-tui-hermes.git"
+  },
   "engines": {
     "node": ">=24.9.0"
   },
