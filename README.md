@@ -50,8 +50,6 @@ bun run check             # typecheck + build + test
 
 ## Documentation
 
-- [SPEC.md](SPEC.md) — Architecture decisions, module layout, 27-capability matrix, and as-built protocol contract
-- [AGENTS.md](AGENTS.md) — Hard invariants, verification commands, and pointers for coding agents
+- [SPEC.md](SPEC.md) — Architecture decisions, 27-capability matrix, and as-built protocol caveats
+- [AGENTS.md](AGENTS.md) — Guardrails, pointers, and session handoff for coding agents
 - [docs/progress.md](docs/progress.md) — Current release state, pending checks, and session handoff
-- [docs/progress-archive.md](docs/progress-archive.md) — Phase 0–4 verification checklist and historical session logs
-- [docs/plans/v0.1-bootstrap.md](docs/plans/v0.1-bootstrap.md) — Archived v0.1 phased bootstrap plan
