@@ -30,7 +30,7 @@
 | 4 | `effort` | **v0.1** | `session.create(reasoning_effort)` + `session.mutate('reasoning')` / `config.set('reasoning')` | 暴露支持档位（支持中英本地化），发射 `effort.changed` |
 | 5 | `compact` | **v0.1** | `session.mutate('compress')` / `session.compress` | 发射 `compaction.start` / `compaction.end`，处理 `noop` / `refused_would_grow` / `aborted` 并同步 `context.usage` |
 | 6 | `fork` | **v0.1** | `session.mutate('branch')` / `session.branch` | 支持按锚点分叉，返回新 `AgentSessionRef` |
-| 7 | `subagents` | **v0.1** | `subagent.list` / `subagent.interrupt` / `subagent.tail` + `subagent.*` 事件 | 断连重连后 `hydrateSubagents` 回收终态；不伪造结构化 `subagents.history` |
+| 7 | `subagents` | **v0.1**（`v0.1.1` 补全） | `subagent.list` / `subagent.interrupt` / `subagent.tail` + `subagent.*` 事件 | 已接入列表对账、中断与终态回收；`v0.1.1` 待补：`subagents.history`（Hermes `SubagentSnapshot.child_session_id` + `session.transcript`）、`subagent.text`、`background`/`parentAgentId`/`parentCallId`/`model`/`depth` 透传、`subagents.messaging`（`delegate_task`）与 `delegations` 失败记录 |
 | 8 | `transcript` | **v0.1** | `session.resume` 快照 + `session.transcript`（分页） / `session.history` | 客户端提供 `record()` / `hasOlder()` / `older()` 窗口分页与历史压缩节点拼接 |
 | 9 | `mcp` | **v0.1** | `mcp.servers.status({})` | 只读展示各 Server 状态（不传不透明 `profile_id`，由认证连接自动绑定当前 profile） |
 | 10 | `sideQuery` | **v0.1** | `prompt.btw` + 事件 `btw.complete` | 关联 `task_id`（含早到缓冲）并支持 `AbortSignal`，不污染主 transcript |
@@ -39,21 +39,38 @@
 | 13 | `commands` | **v0.1** | `commands.catalog` + `command.dispatch` / `slash.exec` + `skills.changed` | 过滤与 `dsh-TUI` 本地冲突的 68 项命令；`send`/`skill` 改写文本或直接回显 `command-output` |
 | 14 | `context` | **v0.1** | `session.stats` / `session.usage` + `session.context_breakdown` | `summary` 走 stats/usage，`full` 叠加 breakdown |
 | 15 | `diagnostics` | **v0.1** | `detect()` 缓存 + WS 连接池状态 | 为 `/doctor` 提供 Hermes 版本、profile、endpoint、epoch 与重连次数（中英本地化） |
-| 16 | `rewind` | **v0.2** | `rollback.list` / `rollback.restore` / `session.undo` | 涉及工作区文件回滚，延后至 v0.2 单独验证 |
+| 16 | `rewind` | **v0.2** | `rollback.list` / `rollback.diff` / `rollback.session_diff` / `rollback.restore` / `session.undo` | 对接 `rewind.preview` 与 `rewind.rewind`；涉及工作区文件回滚，延后至 v0.2 单独验证 |
 | 17–27 | `pendingRetraction`, `modes`, `channels`, `init`, `tasks`, `color`, `account`, `auth`, `workingActivity`, `goals`, `native` | **不声明** | — | `native` 仅返回 `{}`；其余缺省由宿主优雅降级 |
 
 ---
 
-## 3. 核心协议与运行时约定
+## 3. 工具卡片与非 Capability 事件对齐
 
-### 3.1 Gateway 建连、握手与重连补洞
+除 27 项顶层 Capability 外，`dsh-TUI` 通过 `ToolPresentation`（6 种结果卡：`terminal` / `diff` / `read` / `search` / `files` / `generic`，3 种抑制卡：`question` / `subagent` / `todo`）与非 Capability 事件提供富展示：
+
+| 展示面 / 工具 | 当前状态 | 映射与缺口 |
+| --- | --- | --- |
+| `terminal` / `execute_code` | **已支持** | 调用与结果均走 `terminal` 卡片；运行中实时流式 `tool.output` 暂未接入 |
+| `read_file` / `search_files` / `patch` / `write_file` | **已支持** | 对应 `read` / `search` / `diff` 卡片 |
+| `web_search` / `web_extract` / `skill_view` / `skills_list` | **已支持** | `generic` 结构化文本卡片（含 `<untrusted_tool_result>` 解包与逐页错误） |
+| `delegate_task`（`spawn`） | **已支持** | 调用侧返回 `{ card: 'subagent' }` 抑制卡，交由子代理视图承载 |
+| `skill_manage` / `memory` / `delegate_task`（非 `spawn`） | **待优化（`v0.1.1`）** | 仅做了调用标题，缺少结果格式化器，当前回退显示原始 JSON |
+| `todo_list` → `todo.write` | **待接入（`v0.1.1`）** | 尚未使用 `{ card: 'todo' }` 抑制卡并转译 `todo.write` 进 Todo 面板，当前显示原始 JSON |
+| `delegate_task(steer)` → `agent.message` | **待接入（`v0.1.1`）** | 尚未将父→子引导动作映射为 `agent.message` 中继事件 |
+| 其余工具（`cronjob_manage`、`process_manage`、`session_search`、`browser_*`、`mcp__*`） | **通用兜底** | `generic` 标题 + 原始文本/JSON 输出 |
+
+---
+
+## 4. 核心协议与运行时约定
+
+### 4.1 Gateway 建连、握手与重连补洞
 
 - **Ticket 获取（[src/hermes/attach.ts](src/hermes/attach.ts)）**：首连用 `hermes gateway attach --json --start`，断线重连用 `--recover`；按可恢复/不可恢复错误分级（CLI 缺失或配置损坏时停止指数退避）。`ticket`、`protocols` 与原始 attach JSON 严格脱敏，不得出现在日志、错误或诊断信息中。
 - **WS 握手与心跳（[src/hermes/ws-client.ts](src/hermes/ws-client.ts)）**：建连后以 `runtime.describe` 协商 Canonical 能力（`-32601` 降级 Legacy），再声明 `client.capabilities({ server_requests: true })`；每 15s `gateway.ping`（45s 死连接超时），断线后指数退避并通过 `--recover` 换取新 ticket。
 - **补洞与重快照（[src/hermes/replay.ts](src/hermes/replay.ts)）**：按会话追踪 `lastSeenSeq` 与 `epoch`；重连后走 `session.events.since` 补齐缺失事件（期间暂存实时帧防乱序）。遇到 `truncated: true`（Replay Ring 上限 64 会话）、`epoch` 变化、`session.replay_gap` 或挂起 `clarify` 需对齐时，回退全量 `session.resume` 并对账 `approval.pending` 与子代理状态。
 - **连接池清理（[src/hermes/pool.ts](src/hermes/pool.ts)）**：`catalog` 与所有活动 `session` 复用同一连接池；`closeHermesGateway()` 幂等关闭本客户端 WS 连接与定时器。
 
-### 3.2 会话生命周期、`submit` 排序与事件翻译
+### 4.2 会话生命周期、`submit` 排序与事件翻译
 
 - **创建、恢复与释放（[src/session/session.ts](src/session/session.ts)）**：
   - `session.create` / `session.resume` 始终传 `cwd` + `cwd_explicit: true`；`close_on_disconnect: false` 仅在 Legacy 网关或 Canonical 网关 `session_create.parameters` 显式声明时发送（Canonical 网关默认跨断连保活且会拒绝未声明的 `close_on_disconnect`）。
