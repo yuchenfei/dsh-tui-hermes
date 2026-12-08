@@ -1,7 +1,7 @@
 import type { AgentEvent, AssistantBlock, SessionCapabilities } from '../contracts/dsh-tui.js'
 import { transcriptNotificationKind, type TranscriptMessage } from '../hermes/rpc-types.js'
 import {
-  asRecord, nonEmptyStr, parseJsonObject, presentHermesToolCall, presentHermesToolResult,
+  asRecord, extractHermesTodoItems, nonEmptyStr, parseJsonObject, presentHermesToolCall, presentHermesToolResult,
   type PresentedToolResult,
 } from './tool-presentation.js'
 
@@ -348,6 +348,10 @@ export function translateHermesHistory(
         ...(presented.isError && presented.errorText !== undefined ? { errorText: presented.errorText } : {}),
         ...(presented.presentation === undefined ? {} : { presentation: presented.presentation }),
       })
+      if (name === 'todo_list' && !presented.isError) {
+        const items = extractHermesTodoItems(toolText)
+        if (items !== undefined) events.push({ type: 'todo.write', items })
+      }
       if (name === 'delegate_task') emitDelegationResult(callId, args, toolText, presented, time)
     } else if (role === 'user') {
       const kind = transcriptNotificationKind(message.display_kind, text)

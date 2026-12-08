@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { isAbsolute, relative } from 'node:path'
 import type {
+  TodoPanelItem,
   ToolCallPresentation,
   ToolFileDiff,
   ToolPresentationMeta,
@@ -71,6 +72,24 @@ function parseToolResult(name: string, value: unknown): Rec | undefined {
   // the stored result and the model's untrusted-data boundary remain intact.
   const bodyStart = text.indexOf('\n\n', opening.length)
   return bodyStart === -1 ? undefined : parseJsonObject(text.slice(bodyStart + 2, -closing.length))
+}
+
+function todoItems(parsed: Rec | undefined): readonly TodoPanelItem[] | undefined {
+  if (!Array.isArray(parsed?.todos)) return undefined
+  const items: TodoPanelItem[] = []
+  for (const raw of parsed.todos) {
+    const todo = asRecord(raw)
+    const content = nonEmptyStr(todo?.content)
+    const status = todo?.status
+    if (content !== undefined && (status === 'pending' || status === 'in_progress' || status === 'completed')) {
+      items.push({ content, status })
+    }
+  }
+  return items
+}
+
+export function extractHermesTodoItems(raw: unknown): readonly TodoPanelItem[] | undefined {
+  return todoItems(parseToolResult('todo_list', raw))
 }
 
 export function nonEmptyStr(value: unknown): string | undefined {
@@ -276,6 +295,18 @@ function firstString(value: unknown): string | undefined {
   return undefined
 }
 
+function operationCount(count: number): string {
+  return `${count} ${count === 1 ? 'operation' : 'operations'}`
+}
+
+function skillOperationDetail(operation: Rec | undefined): string | undefined {
+  const action = nonEmptyStr(operation?.action)
+  const name = nonEmptyStr(operation?.name) ?? nonEmptyStr(operation?.category)
+  const file = nonEmptyStr(operation?.file_path)
+  const detail = [action, name].filter(Boolean).join(' ')
+  return detail === '' ? file : file === undefined ? detail : `${detail} (${file})`
+}
+
 export interface PresentCallOptions {
   readonly cwd?: string | undefined
   readonly context?: string | null | undefined
@@ -296,6 +327,8 @@ export function presentHermesToolCall(
   const args = parseJsonObject(rawArgs)
 
   switch (name) {
+    case 'todo_list':
+      return { card: 'todo' }
     case 'delegate_task': {
       const action = nonEmptyStr(args?.action) ?? 'spawn'
       if (action === 'spawn') return { card: 'subagent' }
@@ -380,8 +413,7 @@ export function presentHermesToolCall(
       return target === undefined ? undefined : { card: 'generic', title: `WebFetch ${target}`, ...WEB_FETCH_META }
     }
     case 'skill_view':
-    case 'skills_list':
-    case 'skill_manage': {
+    case 'skills_list': {
       const skillName = nonEmptyStr(args?.name)
       const filePath = nonEmptyStr(args?.file_path)
       const category = nonEmptyStr(args?.category)
@@ -390,9 +422,21 @@ export function presentHermesToolCall(
         : (category ?? context)
       return detail === undefined ? undefined : { card: 'generic', title: `Skill ${detail}`, ...SKILL_META }
     }
+    case 'skill_manage': {
+      const operations = Array.isArray(args?.operations) ? args.operations : undefined
+      const detail = operations === undefined ? skillOperationDetail(args)
+        : operations.length === 1 ? skillOperationDetail(asRecord(operations[0])) : undefined
+      const title = operations !== undefined && operations.length > 1
+        ? `Skill · ${operationCount(operations.length)}`
+        : withVerb('Skill', detail ?? context) ?? 'Skill management'
+      return { card: 'generic', title, ...SKILL_META }
+    }
     case 'memory': {
-      const target = nonEmptyStr(args?.target) ?? context
-      return target === undefined ? undefined : { card: 'generic', title: `Memory ${target}`, ...MUTATE_META }
+      const target = withVerb('Memory', nonEmptyStr(args?.target) ?? context) ?? 'Memory'
+      const operations = Array.isArray(args?.operations) ? args.operations : undefined
+      const detail = operations === undefined ? nonEmptyStr(args?.action)
+        : operations.length === 1 ? nonEmptyStr(asRecord(operations[0])?.action) : operationCount(operations.length)
+      return { card: 'generic', title: detail === undefined ? target : `${target} · ${detail}`, ...MUTATE_META }
     }
     default: {
       const mcp = mcpTitle(name)
@@ -434,6 +478,101 @@ function fallbackRawText(
   return JSON.stringify(rawResult) ?? ''
 }
 
+function skillLintLines(result: Rec): string[] {
+  const warnings = Array.isArray(result.lint_warnings) ? result.lint_warnings : []
+  const lines: string[] = []
+  for (const warning of warnings) {
+    const finding = asRecord(warning)
+    const message = nonEmptyStr(warning) ?? nonEmptyStr(finding?.message)
+    if (message === undefined) continue
+    const rule = nonEmptyStr(finding?.rule)
+    lines.push(rule === undefined ? `Warning: ${message}` : `Warning (${rule}): ${message}`)
+  }
+  const hint = nonEmptyStr(result.lint_hint)
+  if (hint !== undefined) lines.push(hint)
+  return lines
+}
+
+function formatSkillManageResult(result: Rec, cwd: string): string {
+  if (Array.isArray(result.results)) {
+    const count = finiteNum(result.operations_applied) ?? result.results.length
+    const lines = [`Applied ${operationCount(count)}.`]
+    for (const item of result.results) {
+      const operation = asRecord(item)
+      if (operation === undefined) continue
+      const detail = skillOperationDetail(operation)
+      if (detail !== undefined) lines.push(`- ${detail}`)
+      lines.push(...skillLintLines(operation))
+    }
+    return lines.join('\n')
+  }
+  const path = nonEmptyStr(result.path)
+  return [nonEmptyStr(result.message) ?? 'Skill updated.', path === undefined ? undefined : displayPath(path, cwd),
+    ...skillLintLines(result)].filter(Boolean).join('\n')
+}
+
+function durationText(value: unknown): string | undefined {
+  const seconds = finiteNum(value)
+  return seconds === undefined ? undefined : `${seconds}s`
+}
+
+function formatDelegateControlResult(action: string, result: Rec, args: Rec | undefined): string {
+  const note = nonEmptyStr(result.note)
+  const lines: Array<string | undefined> = []
+  switch (action) {
+    case 'list': {
+      const agents = Array.isArray(result.subagents) ? result.subagents : []
+      const count = finiteNum(result.count) ?? agents.length
+      lines.push(count === 0 ? 'No subagents.' : `${count} ${count === 1 ? 'subagent' : 'subagents'}`)
+      for (const item of agents) {
+        const agent = asRecord(item)
+        const id = nonEmptyStr(agent?.subagent_id)
+        if (id === undefined) continue
+        const details = [id, nonEmptyStr(agent?.status), nonEmptyStr(agent?.model),
+          durationText(agent?.running_seconds), nonEmptyStr(agent?.goal)]
+        lines.push(`- ${details.filter(Boolean).join(' · ')}`)
+      }
+      break
+    }
+    case 'steer':
+    case 'stop': {
+      const id = nonEmptyStr(result.subagent_id) ?? nonEmptyStr(args?.subagent_id)
+      lines.push([`Subagent ${action}`, id, nonEmptyStr(result.status)].filter(Boolean).join(' · '))
+      break
+    }
+    case 'continue': {
+      if (result.mode === 'background' || result.status === 'dispatched') {
+        const goals = Array.isArray(result.goals) ? result.goals : []
+        const ids = Array.isArray(result.subagent_ids) ? result.subagent_ids : []
+        const count = finiteNum(result.count) ?? Math.max(goals.length, ids.length)
+        const title = `Dispatched ${count} background ${count === 1 ? 'task' : 'tasks'}`
+        lines.push([title, nonEmptyStr(result.delegation_id)].filter(Boolean).join(' · '))
+        for (let index = 0; index < Math.max(goals.length, ids.length); index += 1) {
+          const detail = [nonEmptyStr(ids[index]), nonEmptyStr(goals[index])].filter(Boolean).join(' · ')
+          if (detail !== '') lines.push(`- ${detail}`)
+        }
+      } else if (Array.isArray(result.results)) {
+        const duration = durationText(result.total_duration_seconds)
+        lines.push(duration === undefined ? 'Subagent continue' : `Subagent continue · ${duration} total`)
+        result.results.forEach((item: unknown, index: number) => {
+          const task = asRecord(item)
+          if (task === undefined) return
+          const number = (finiteNum(task.task_index) ?? index) + 1
+          const details = [nonEmptyStr(task.subagent_id), nonEmptyStr(task.status), durationText(task.duration_seconds)]
+          lines.push([`Task ${number}`, ...details].filter(Boolean).join(' · '),
+            nonEmptyStr(task.summary), withVerb('Error:', nonEmptyStr(task.error)))
+        })
+      } else {
+        lines.push('Subagent continue')
+      }
+      break
+    }
+    default:
+      lines.push(`Subagent ${action}`)
+  }
+  return [...lines, note].filter(Boolean).join('\n')
+}
+
 /**
  * Translate a Hermes tool result (object or JSON string) into clean display
  * text and a `dsh-TUI` `ToolResultPresentation` card view.
@@ -449,6 +588,43 @@ export function presentHermesToolResult(
   const parsed = parseToolResult(name, rawResult) ?? parseToolResult(name, options.resultText)
   const gatewayError = nonEmptyStr(options.error)
   const isError = options.isError === true || gatewayError !== undefined
+  const delegationAction = name === 'delegate_task' ? nonEmptyStr(args?.action) ?? 'spawn' : undefined
+
+  if (name === 'skill_manage' || name === 'memory' || (delegationAction !== undefined && delegationAction !== 'spawn')) {
+    const label = name === 'skill_manage' ? 'Skill management' : name === 'memory' ? 'Memory' : 'Subagent control'
+    const error = gatewayError ?? nonEmptyStr(parsed?.error)
+    const usage = name === 'memory' ? withVerb('Usage:', nonEmptyStr(parsed?.usage)) : undefined
+    if (isError || error !== undefined || parsed?.success === false) {
+      const text = [error ?? `${label} failed.`, usage].filter(Boolean).join('\n')
+      return { text, isError: true, errorText: text }
+    }
+
+    let text = `${label} returned no result details.`
+    const meta = name === 'skill_manage' ? SKILL_META : name === 'memory' ? MUTATE_META : OTHER_META
+    if (parsed !== undefined) {
+      if (delegationAction !== undefined) {
+        text = formatDelegateControlResult(delegationAction, parsed, args)
+      } else if (parsed.staged === true) {
+        text = ['Awaiting approval', nonEmptyStr(parsed.gist), nonEmptyStr(parsed.message)].filter(Boolean).join('\n')
+      } else if (parsed.success === true) {
+        text = name === 'skill_manage' ? formatSkillManageResult(parsed, cwd)
+          : [nonEmptyStr(parsed.message) ?? 'Memory updated.', usage, nonEmptyStr(parsed.note)].filter(Boolean).join('\n')
+      }
+    }
+    return { text, isError: false, presentation: { card: 'generic', content: [{ type: 'text', text }], ...meta } }
+  }
+
+  if (name === 'todo_list') {
+    const error = gatewayError ?? nonEmptyStr(parsed?.error)
+    if (isError || error !== undefined) {
+      const text = error ?? 'Todo tool failed.'
+      return { text, isError: true, errorText: text }
+    }
+    const items = todoItems(parsed) ?? extractHermesTodoItems(options.resultText)
+    if (items === undefined) return { text: 'No todo snapshot returned.', isError: false }
+    const text = items.length === 0 ? 'No todos.' : items.map(item => `- ${item.status.replace('_', ' ')} · ${item.content}`).join('\n')
+    return { text, isError: false }
+  }
 
   // dsh-TUI renders isError results as error text only. A structured execution
   // result reports failure via the terminal card's exit code instead.

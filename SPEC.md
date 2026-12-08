@@ -54,8 +54,8 @@
 | `read_file` / `search_files` / `patch` / `write_file` | **已支持** | 对应 `read` / `search` / `diff` 卡片 |
 | `web_search` / `web_extract` / `skill_view` / `skills_list` | **已支持** | `generic` 结构化文本卡片（含 `<untrusted_tool_result>` 解包与逐页错误） |
 | `delegate_task`（`spawn`） | **已支持** | 调用侧返回 `{ card: 'subagent' }` 抑制卡，交由子代理视图承载 |
-| `skill_manage` / `memory` / `delegate_task`（非 `spawn`） | **待优化（`v0.1.1`）** | 仅做了调用标题，缺少结果格式化器，当前回退显示原始 JSON |
-| `todo_list` → `todo.write` | **待接入（`v0.1.1`）** | 尚未使用 `{ card: 'todo' }` 抑制卡并转译 `todo.write` 进 Todo 面板，当前显示原始 JSON |
+| `skill_manage` / `memory` / `delegate_task`（非 `spawn`） | **已支持** | 含批量/单操作标题与可读结果/审批暂存/错误格式化，不回退原始 JSON |
+| `todo_list` → `todo.write` | **已支持** | 调用返回 `{ card: 'todo' }` 抑制卡；实时（`todo.updated` 与 `tool.complete` 回退）与历史回放均发射 `todo.write`（过滤 `cancelled`，空列表清空面板） |
 | `delegate_task(steer)` → `agent.message` | **待接入（`v0.1.1`）** | 尚未将父→子引导动作映射为 `agent.message` 中继事件 |
 | 其余工具（`cronjob_manage`、`process_manage`、`session_search`、`browser_*`、`mcp__*`） | **通用兜底** | `generic` 标题 + 原始文本/JSON 输出 |
 

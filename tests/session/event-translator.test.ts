@@ -24,6 +24,39 @@ function batch(wake: TranslatedBatch['wake'], ...events: AgentEvent[]): Translat
 }
 
 describe('Hermes event translator', () => {
+  test('applies live todo snapshots without opening a turn', () => {
+    const { send, translator } = setup()
+    expect(send('todo.updated', { revision: 1, todos: [{ content: 'Review', status: 'pending' }] })).toEqual(
+      batch('frame', { type: 'todo.write', items: [{ content: 'Review', status: 'pending' }] }),
+    )
+    expect(send('todo.updated', { revision: 2, todos: [] })).toEqual(batch('frame', { type: 'todo.write', items: [] }))
+    expect(send('todo.updated', { revision: 3 })).toEqual(noBatch)
+    expect(translator.isTurnOpen()).toBe(false)
+  })
+
+  test('applies successful todo completions from result, result text, or the wire snapshot', () => {
+    const { send } = setup()
+    const todos = [{ content: 'Review', status: 'completed' }] as const
+    expect(send('tool.start', { tool_id: 'todos', name: 'todo_list' }).events.find(e => e.type === 'tool.call')).toMatchObject({
+      presentation: { card: 'todo' },
+    })
+    expect(send('tool.complete', { tool_id: 'todos', result: { todos } }).events).toContainEqual({ type: 'todo.write', items: todos })
+    for (const fields of [{ result_text: '{"todos":[]}' }, { todos: [] }]) {
+      expect(send('tool.complete', { tool_id: 'todos', name: 'todo_list', ...fields }).events).toContainEqual({
+        type: 'todo.write', items: [],
+      })
+    }
+  })
+
+  test('leaves the todo panel alone when a completion fails or has no snapshot', () => {
+    const { send } = setup()
+    const complete = (fields: object) => send('tool.complete', { tool_id: 'todos', name: 'todo_list', ...fields }).events
+    const failed = complete({ result: { error: 'Invalid status', todos: [] } })
+    expect(failed.find(e => e.type === 'tool.result')).toMatchObject({ isError: true, errorText: 'Invalid status' })
+    expect(failed.some(e => e.type === 'todo.write')).toBe(false)
+    expect(complete({ result: {} }).some(e => e.type === 'todo.write')).toBe(false)
+  })
+
   test.each([
     { is_error: true, error: 'No model configured' },
     { result: { error: 'No model configured' } },

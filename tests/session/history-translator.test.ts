@@ -19,6 +19,31 @@ const backgroundDispatch = (...subagentIds: string[]) => delegationResult({
 const batchHeader = '[ASYNC DELEGATION BATCH COMPLETE — deleg_e15a8990]'
 
 describe('Hermes history translation', () => {
+  test('replays todo snapshots in order and clears the panel after cancellation', () => {
+    const { events } = history.translateHermesHistory([
+      { role: 'assistant', tool_calls: [{ id: 'first', function: { name: 'todo_list', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'first', content: '{"todos":[{"content":"Review","status":"in_progress"}]}' },
+      { role: 'tool', name: 'todo_list', tool_call_id: 'clear' },
+    ], { now, rawMessages: [
+      { role: 'tool', tool_call_id: 'clear', content: '{"todos":[{"content":"Review","status":"cancelled"}]}' },
+    ] })
+    expect(events.find(e => e.type === 'tool.call')).toMatchObject({ presentation: { card: 'todo' } })
+    expect(events.filter(e => e.type === 'todo.write')).toEqual([
+      { type: 'todo.write', items: [{ content: 'Review', status: 'in_progress' }] },
+      { type: 'todo.write', items: [] },
+    ])
+  })
+
+  test('does not replay todo snapshots from tool errors or malformed history', () => {
+    const { events } = history.translateHermesHistory([
+      { role: 'tool', name: 'todo_list', content: '{"error":"Invalid status","todos":[]}' },
+      { role: 'tool', name: 'todo_list', is_error: true, content: '{"todos":[]}' },
+      { role: 'tool', name: 'todo_list', content: 'Not a snapshot' },
+    ], { now })
+    expect(events.find(e => e.type === 'tool.result')).toMatchObject({ isError: true, errorText: 'Invalid status' })
+    expect(events.some(e => e.type === 'todo.write')).toBe(false)
+  })
+
   test('settles a background agent from the Hermes batch notification', () => {
     const { events, anchorToRowId, anchorToCount } = history.translateHermesHistory([
       { role: 'user', row_id: 1, text: 'Review this change' },

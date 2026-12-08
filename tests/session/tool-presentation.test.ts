@@ -3,6 +3,7 @@ import { createHermesEventTranslator } from '../../src/session/event-translator.
 import { translateHermesHistory } from '../../src/session/history-translator.js'
 import {
   displayPath,
+  extractHermesTodoItems,
   presentHermesToolCall,
   presentHermesToolResult,
 } from '../../src/session/tool-presentation.js'
@@ -10,6 +11,160 @@ import {
 const CWD = '/Users/dev/project'
 
 describe('Hermes tool presentation', () => {
+  test('extracts only supported, non-empty todos from an object, JSON, or a wrapped result', () => {
+    const snapshot = { todos: [
+      { id: '1', content: 'Plan', status: 'pending' },
+      { id: '2', parent: '1', content: 'Review', status: 'in_progress' },
+      { content: 'Ship', status: 'completed' },
+      { content: 'Cancel', status: 'cancelled' },
+      { content: 'Unknown', status: 'other' },
+      { content: '  ', status: 'pending' },
+      { content: 123, status: 'pending' },
+      null,
+    ] }
+    const json = JSON.stringify(snapshot)
+    const wrapped = `<untrusted_tool_result source="todo_list">\nNotice.\n\n${json}\n</untrusted_tool_result>`
+    for (const raw of [snapshot, json, wrapped]) {
+      expect(extractHermesTodoItems(raw)).toEqual([
+        { content: 'Plan', status: 'pending' },
+        { content: 'Review', status: 'in_progress' },
+        { content: 'Ship', status: 'completed' },
+      ])
+    }
+  })
+
+  test('distinguishes empty todo snapshots from invalid payloads', () => {
+    expect(extractHermesTodoItems({ todos: [] })).toEqual([])
+    expect(extractHermesTodoItems({ todos: [{ content: 'Old task', status: 'cancelled' }] })).toEqual([])
+    for (const raw of [null, 'invalid', {}, { todos: null }]) {
+      expect(extractHermesTodoItems(raw)).toBeUndefined()
+    }
+  })
+
+  test('suppresses todo calls and formats todo success and errors', () => {
+    expect(presentHermesToolCall('todo_list', {})).toEqual({ card: 'todo' })
+    expect(presentHermesToolResult('todo_list', {}, { todos: [] })).toEqual({ text: 'No todos.', isError: false })
+    expect(presentHermesToolResult('todo_list', {}, { todos: [{ content: 'Plan', status: 'pending' }] }).text).toContain('Plan')
+    expect(presentHermesToolResult('todo_list', {}, { error: 'Bad status' })).toEqual({
+      text: 'Bad status', isError: true, errorText: 'Bad status',
+    })
+  })
+
+  test.each([
+    [{ action: 'patch', name: 'review', file_path: 'references/rules.md' }, 'Skill patch review (references/rules.md)'],
+    [{ operations: [{ action: 'delete', name: 'review' }] }, 'Skill delete review'],
+    [{ operations: [{ action: 'patch', name: 'review' }, { action: 'create', name: 'build' }] }, 'Skill · 2 operations'],
+  ])('labels skill management calls with their operation details', (args, title) => {
+    expect(presentHermesToolCall('skill_manage', args)).toMatchObject({ card: 'generic', title })
+  })
+
+  test('shows the single skill result with its path and lint advice', () => {
+    const result = presentHermesToolResult('skill_manage', {}, {
+      success: true, message: 'Skill updated', path: '/skills/review/SKILL.md',
+      lint_warnings: [{ rule: 'heading', severity: 'warning', message: 'Use a heading' }, null],
+      lint_hint: 'Review the warnings',
+    })
+    expect(result).toMatchObject({ isError: false, presentation: { card: 'generic' } })
+    expect(result.text).toContain('Skill updated')
+    expect(result.text).toContain('/skills/review/SKILL.md')
+    expect(result.text).toContain('Use a heading')
+    expect(result.text).toContain('Review the warnings')
+    expect(result.text).not.toContain('lint_warnings')
+  })
+
+  test('lists applied skill operations and their lint advice', () => {
+    const { text } = presentHermesToolResult('skill_manage', {}, {
+      success: true, operations_applied: 2, results: [
+        { name: 'review', action: 'patch', file_path: 'references/rules.md', lint_warnings: ['Prefer short headings'] },
+        { name: 'build', action: 'create', file_path: null },
+      ],
+    })
+    for (const part of ['2 operations', 'patch review', 'references/rules.md', 'Prefer short headings', 'create build']) {
+      expect(text).toContain(part)
+    }
+    expect(text).not.toContain('operations_applied')
+  })
+
+  test.each([
+    [{ target: 'user', action: 'add' }, 'Memory user · add'],
+    [{ target: 'memory', operations: [{ action: 'remove' }] }, 'Memory memory · remove'],
+    [{ target: 'user', operations: [{ action: 'add' }, { action: 'patch' }] }, 'Memory user · 2 operations'],
+  ])('labels memory calls with the target and operation details', (args, title) => {
+    expect(presentHermesToolCall('memory', args)).toMatchObject({ card: 'generic', title })
+  })
+
+  test('shows memory messages and usage without exposing stored entries', () => {
+    const result = presentHermesToolResult('memory', {}, JSON.stringify({
+      success: true, done: true, target: 'user', usage: '15% (300/2000 chars)', entry_count: 2,
+      message: 'Memory saved', note: 'Combined duplicates', current_entries: ['Private entry'],
+    }))
+    expect(result).toMatchObject({ isError: false, presentation: { card: 'generic', category: 'mutate' } })
+    expect(result.text).toBe('Memory saved\nUsage: 15% (300/2000 chars)\nCombined duplicates')
+  })
+
+  test.each(['skill_manage', 'memory'])('presents staged %s changes as awaiting approval', name => {
+    const result = presentHermesToolResult(name, {}, { success: true, staged: true, pending_id: 'p-1', gist: 'Patch review', message: 'Change queued' })
+    expect(result).toMatchObject({ isError: false, presentation: { card: 'generic' } })
+    expect(result.text).toContain('Awaiting approval')
+    expect(result.text).toContain('Change queued')
+    expect(result.text).not.toContain('pending_id')
+  })
+
+  test.each(['skill_manage', 'memory'])('formats %s errors and incomplete failures as error text', name => {
+    expect(presentHermesToolResult(name, {}, { success: false, error: 'Permission denied' })).toEqual({
+      text: 'Permission denied', isError: true, errorText: 'Permission denied',
+    })
+    const failed = presentHermesToolResult(name, {}, { success: false, details: ['unexpected'] })
+    expect(failed.isError).toBe(true)
+    expect(failed.errorText).toBe(failed.text)
+    expect(failed.text).not.toContain('details')
+  })
+
+  test('formats listed subagents with status, model and goal', () => {
+    const { text, presentation } = presentHermesToolResult('delegate_task', { action: 'list' }, {
+      action: 'list', count: 1, subagents: [{ subagent_id: 'sa-1', goal: 'Review changes', model: 'gpt', status: 'running', running_seconds: 5 }],
+    })
+    expect(presentation?.card).toBe('generic')
+    for (const part of ['sa-1', 'Review changes', 'gpt', 'running', '5s']) expect(text).toContain(part)
+    expect(text).not.toContain('subagent_id')
+    expect(presentHermesToolResult('delegate_task', { action: 'list' }, { action: 'list', count: 0, subagents: [] }).text).toBe('No subagents.')
+  })
+
+  test.each([['steer', 'delivered'], ['stop', 'stopped']])('formats %s results with the agent and status', (action, status) => {
+    const { text, isError } = presentHermesToolResult('delegate_task', { action }, { action, subagent_id: 'sa-1', status, note: 'Control request processed' })
+    expect(isError).toBe(false)
+    for (const part of [action, 'sa-1', status, 'Control request processed']) expect(text).toContain(part)
+    expect(text).not.toContain('subagent_id')
+  })
+
+  test('formats both continue result modes with dispatch or task details', () => {
+    const args = { action: 'continue' }
+    const background = presentHermesToolResult('delegate_task', args, {
+      status: 'dispatched', mode: 'background', count: 1, delegation_id: 'd-1', goals: ['Check tests'], subagent_ids: ['sa-1'],
+    })
+    const sync = presentHermesToolResult('delegate_task', args, {
+      results: [{ task_index: 0, status: 'completed', summary: 'Checks passed', duration_seconds: 2 },
+        { task_index: 1, subagent_id: 'sa-2', status: 'error', error: 'Timed out' }], total_duration_seconds: 3,
+    })
+    for (const part of ['background', 'd-1', 'sa-1', 'Check tests']) expect(background.text).toContain(part)
+    for (const part of ['Task 1', 'Checks passed', '2s', 'sa-2', 'Timed out', '3s']) expect(sync.text).toContain(part)
+    expect(sync.text).not.toContain('task_index')
+  })
+
+  test('formats delegation control errors and preserves the legacy spawn result', () => {
+    expect(presentHermesToolResult('delegate_task', { action: 'stop' }, { error: 'Agent missing' })).toEqual({
+      text: 'Agent missing', isError: true, errorText: 'Agent missing',
+    })
+    const spawned = '{"status":"dispatched","delegation_id":"d-1"}'
+    expect(presentHermesToolResult('delegate_task', {}, spawned)).toEqual({ text: spawned, isError: false })
+  })
+
+  test.each(['skill_manage', 'memory', 'delegate_task'])('avoids raw JSON for unrecognized %s results', name => {
+    const result = presentHermesToolResult(name, { action: 'list' }, { unknown_field: 'unknown' })
+    expect(result.text).not.toContain('unknown_field')
+    expect(result.presentation?.card).toBe('generic')
+  })
+
   test.each([{}, { action: 'spawn' }])('suppresses the raw delegation spawn card for %j', args => {
     expect(presentHermesToolCall('delegate_task', args)).toEqual({ card: 'subagent' })
   })

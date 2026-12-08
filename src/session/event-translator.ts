@@ -7,7 +7,7 @@ import type {
   NoticePayload, SessionLiveInfo, SessionTitlePayload, SessionUsagePayload, StatusUpdatePayload,
   StreamDeltaPayload, ToolCompletePayload, ToolProgressPayload, ToolStartPayload,
 } from '../hermes/rpc-types.js'
-import { presentHermesToolCall, presentHermesToolResult } from './tool-presentation.js'
+import { extractHermesTodoItems, presentHermesToolCall, presentHermesToolResult } from './tool-presentation.js'
 
 export interface EventTranslatorOptions {
   readonly sessionId: string
@@ -423,14 +423,21 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         }
         return batch('frame')
       }
+      case 'todo.updated': {
+        const items = extractHermesTodoItems(payload)
+        if (items === undefined) return batch('none')
+        events.push({ type: 'todo.write', items })
+        return batch('frame')
+      }
       case 'tool.complete': {
         const tool = payload as ToolCompletePayload
         const time = now()
         const callId = tool.tool_id
         const open = openTools.get(callId)
         openTools.delete(callId)
+        const name = tool.name ?? open?.name ?? ''
         const presented = presentHermesToolResult(
-          tool.name ?? open?.name ?? '',
+          name,
           tool.args ?? open?.args,
           tool.result,
           {
@@ -449,6 +456,11 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
           ...(presented.isError && presented.errorText !== undefined ? { errorText: presented.errorText } : {}),
           ...(presented.presentation === undefined ? {} : { presentation: presented.presentation }),
         })
+        if (name === 'todo_list' && !presented.isError) {
+          const items = extractHermesTodoItems(tool.result) ?? extractHermesTodoItems(tool.result_text)
+            ?? extractHermesTodoItems(payload)
+          if (items !== undefined) events.push({ type: 'todo.write', items })
+        }
         if (open?.subagent && presented.errorText !== undefined) {
           events.push({ type: 'notice', level: 'error', text: presented.errorText, callId })
         }
