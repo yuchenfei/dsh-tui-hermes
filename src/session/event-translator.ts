@@ -84,6 +84,11 @@ interface UsageFields extends HermesUsage {
   readonly context_max?: number | null
 }
 
+interface CumulativeUsage {
+  readonly tokens: UsageDelta
+  readonly prompt?: number
+}
+
 interface TurnCacheSnapshot {
   readonly input?: number
   readonly prompt?: number
@@ -95,18 +100,23 @@ function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
-function toUsage(payload: UsageFields | null | undefined, snapshot?: TurnCacheSnapshot): UsageDelta | undefined {
+function readCumulativeUsage(payload: UsageFields | null | undefined, snapshot?: TurnCacheSnapshot): CumulativeUsage | undefined {
   if (payload == null) return undefined
-  let input = finiteNumber(payload.input_tokens ?? payload.prompt_tokens ?? payload.input ?? payload.prompt)
+  let input = finiteNumber(payload.input_tokens ?? payload.input ?? payload.prompt_tokens ?? payload.prompt)
   const output = finiteNumber(payload.output_tokens ?? payload.completion_tokens ?? payload.output ?? payload.completion)
   let cacheRead = finiteNumber(payload.cache_read_tokens ?? payload.cache_read)
   let cacheWrite = finiteNumber(payload.cache_write_tokens ?? payload.cache_creation_tokens ?? payload.cache_write)
   const promptTotal = finiteNumber(payload.prompt_tokens ?? payload.prompt)
 
+  const hitPct = finiteNumber(payload.cache_hit_pct)
+  const validHitPct = hitPct !== undefined && hitPct >= 0 && hitPct <= 100
+
   // Hermes `message.complete.usage` (tui_usage / _get_usage) omits raw cache token counts and
   // only carries `cache_hit_pct`; canonical `session.usage` frames in the same turn carry the
   // exact `cache_read_tokens` / `cache_write_tokens` / `input_tokens` counters.
-  if (snapshot !== undefined) {
+  // A changed prompt total makes the last tick's cache counts stale.
+  const promptChanged = snapshot?.prompt !== undefined && promptTotal !== undefined && snapshot.prompt !== promptTotal
+  if (snapshot !== undefined && !(promptChanged && validHitPct)) {
     if (cacheRead === undefined && snapshot.cacheRead !== undefined) cacheRead = snapshot.cacheRead
     if (cacheWrite === undefined && snapshot.cacheWrite !== undefined) cacheWrite = snapshot.cacheWrite
     if (snapshot.input !== undefined && payload.input_tokens == null) {
@@ -122,8 +132,7 @@ function toUsage(payload: UsageFields | null | undefined, snapshot?: TurnCacheSn
   }
 
   // Fallback for embedded gateway / ticker-only mode where only `cache_hit_pct` is emitted.
-  const hitPct = finiteNumber(payload.cache_hit_pct)
-  if (cacheRead === undefined && hitPct !== undefined && hitPct >= 0 && hitPct <= 100) {
+  if (cacheRead === undefined && validHitPct) {
     const totalPrompt = promptTotal ?? input
     if (totalPrompt !== undefined && totalPrompt > 0) {
       cacheRead = Math.round((hitPct / 100) * totalPrompt)
@@ -139,11 +148,27 @@ function toUsage(payload: UsageFields | null | undefined, snapshot?: TurnCacheSn
 
   if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) return undefined
   return {
-    ...(input !== undefined ? { input } : {}),
-    ...(output !== undefined ? { output } : {}),
-    ...(cacheRead !== undefined ? { cacheRead } : {}),
-    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    tokens: {
+      ...(input !== undefined ? { input } : {}),
+      ...(output !== undefined ? { output } : {}),
+      ...(cacheRead !== undefined ? { cacheRead } : {}),
+      ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    },
+    ...(promptTotal !== undefined ? { prompt: promptTotal } : {}),
   }
+}
+
+function usageRegressed(snapshot: CumulativeUsage, previous: CumulativeUsage): boolean {
+  const { tokens, prompt } = snapshot
+  const comparableDifference = (key: keyof UsageDelta) => {
+    const current = tokens[key]
+    const prior = previous.tokens[key]
+    return current !== undefined && prior !== undefined ? current - prior : 0
+  }
+  const promptDifference = prompt !== undefined && previous.prompt !== undefined
+    ? prompt - previous.prompt
+    : comparableDifference('input') + comparableDifference('cacheRead') + comparableDifference('cacheWrite')
+  return promptDifference + comparableDifference('output') < 0
 }
 
 function positiveFinite(value: unknown): value is number {
@@ -181,6 +206,8 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
   let settledAssistantInTurn = false
   let attempt: Attempt | undefined
   let turnCache: TurnCacheSnapshot | undefined
+  let turnUsage: CumulativeUsage | undefined
+  let committedUsage: CumulativeUsage | undefined
   const openTools = new Map<string, { callId: string; name: string; args: unknown; startedAt: number; subagent: boolean }>()
   const deltaDedup = new Map<string, number>()
   let model = options.initialModel
@@ -275,12 +302,35 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
     settledAssistantInTurn = true
   }
 
+  function emitUsage(events: AgentEvent[], usage: UsageDelta, time: number): void {
+    events.push({ type: 'usage', seq: nextSeq(), turn, step, usage, time, ...(model ? { model } : {}) })
+  }
+
+  function commitUsage(snapshot: CumulativeUsage | undefined, allowInitialZero = false): UsageDelta | undefined {
+    if (snapshot === undefined) return undefined
+    const previous = committedUsage
+    const { tokens } = snapshot
+    if (previous === undefined && !allowInitialZero && !Object.values(tokens).some(value => value > 0)) return undefined
+    const previousTokens = previous !== undefined && !usageRegressed(snapshot, previous) ? previous.tokens : {}
+    committedUsage = { ...snapshot, tokens: { ...previousTokens, ...tokens } }
+    if (previous === undefined) return tokens
+    const { input, output, cacheRead, cacheWrite } = tokens
+    const delta: UsageDelta = {
+      ...(input === undefined ? {} : { input: Math.max(0, input - (previousTokens.input ?? 0)) }),
+      ...(output === undefined ? {} : { output: Math.max(0, output - (previousTokens.output ?? 0)) }),
+      ...(cacheRead === undefined ? {} : { cacheRead: Math.max(0, cacheRead - (previousTokens.cacheRead ?? 0)) }),
+      ...(cacheWrite === undefined ? {} : { cacheWrite: Math.max(0, cacheWrite - (previousTokens.cacheWrite ?? 0)) }),
+    }
+    return Object.values(delta).some(value => value > 0) ? delta : undefined
+  }
+
   function resetStreaming(): void {
     step = 0
     toolBatchFinished = false
     settledAssistantInTurn = false
     attempt = undefined
     turnCache = undefined
+    turnUsage = undefined
     openTools.clear()
     deltaDedup.clear()
   }
@@ -476,15 +526,17 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
           events.push({ type: 'notice', level: 'error', text: presented.errorText, callId })
         }
         if (openTools.size === 0) {
-          if (attempt !== undefined) {
-            // The projector drops provisional rows at attempt end. Settle the
-            // commentary leading into the tools before releasing the attempt.
-            const blocks = assistantBlocks(attempt.streamedReasoning, attempt.streamedText)
-            if (blocks.length > 0) settleAssistant(events, blocks, time, { kind: 'completed' })
-            else {
+          const usage = commitUsage(turnUsage)
+          const blocks = assistantBlocks(attempt?.streamedReasoning ?? '', attempt?.streamedText ?? '')
+          // Keep commentary visible when the projector drops provisional rows at attempt end.
+          if (blocks.length > 0) {
+            settleAssistant(events, blocks, time, { kind: 'completed' }, usage)
+          } else {
+            if (attempt !== undefined) {
               events.push({ type: 'assistant.attempt.end', attemptId: attempt.attemptId, turn, step, outcome: 'committed' })
               attempt = undefined
             }
+            if (usage !== undefined) emitUsage(events, usage, time)
           }
           toolBatchFinished = true
         }
@@ -503,16 +555,14 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         const shouldSettle = !reuseSuppressed && (blocks.length > 0 || attempt !== undefined)
         if (shouldSettle || reason.kind !== 'completed') ensureTurn(events, time)
         if (shouldSettle && blocks.length > 0) advanceStep(events)
-        const usage = toUsage(message.usage, turnCache)
+        const usage = commitUsage(readCumulativeUsage(message.usage, turnCache) ?? turnUsage, true)
         const amount = message.usage?.cost_usd
         const cost: CostReport | undefined = typeof amount === 'number' && Number.isFinite(amount)
           ? { amount, currency: 'USD', source: 'backend' } : undefined
         if (shouldSettle) {
           settleAssistant(events, blocks, time, reason, usage)
         } else if (usage !== undefined && step !== 0) {
-          // Book authoritative turn-end usage when no final assistant.message is emitted
-          // (e.g. tool-only turn or response_reused: true).
-          events.push({ type: 'usage', seq: nextSeq(), turn, step, usage, time, ...(model ? { model } : {}) })
+          emitUsage(events, usage, time)
         }
         if (typeof message.warning === 'string' && message.warning.trim() !== '') {
           events.push({ type: 'notice', level: 'warning', text: message.warning })
@@ -546,9 +596,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         setTitle(events, (payload as SessionTitlePayload).title)
         return batch(events.length > 0 ? 'sync' : 'none')
       case 'session.usage': {
-        // Hermes `session.usage` is a cumulative/status-bar mid-turn tick, not a per-step
-        // billing increment. Emit only `context.usage` here so dsh-TUI's `bookUsage()`
-        // does not double-count tokens alongside `message.complete.usage`.
+        // Show context usage immediately. Book cumulative token snapshots at step boundaries.
         const report = payload as SessionUsagePayload
         const nested: UsageFields | undefined = report.usage ?? undefined
         const tokens: UsageFields = nested ?? report
@@ -558,7 +606,17 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
         const rawCacheWrite = finiteNumber(
           report.cache_write_tokens ?? nested?.cache_write_tokens ?? nested?.cache_creation_tokens ?? nested?.cache_write,
         )
-        if (rawCacheRead !== undefined || rawCacheWrite !== undefined) {
+        const snapshot = readCumulativeUsage({
+          ...nested, ...report,
+          input_tokens: report.input_tokens ?? nested?.input_tokens ?? null,
+          output_tokens: report.output_tokens ?? report.completion_tokens ?? nested?.output_tokens ?? nested?.completion_tokens ?? null,
+          prompt_tokens: rawPrompt ?? null,
+          cache_read_tokens: rawCacheRead ?? null,
+          cache_write_tokens: rawCacheWrite ?? null,
+        })
+        if (step === 0) committedUsage ??= snapshot
+        else if (snapshot !== undefined) turnUsage = snapshot
+        if (step !== 0 && (rawCacheRead !== undefined || rawCacheWrite !== undefined)) {
           turnCache = {
             ...(rawInput !== undefined ? { input: rawInput } : {}),
             ...(rawPrompt !== undefined ? { prompt: rawPrompt } : {}),
@@ -566,7 +624,7 @@ export function createHermesEventTranslator(options: EventTranslatorOptions): He
             ...(rawCacheWrite !== undefined ? { cacheWrite: rawCacheWrite } : {}),
           }
         }
-        const usage = toUsage(tokens) ?? toUsage(report)
+        const usage = (readCumulativeUsage(tokens) ?? readCumulativeUsage(report))?.tokens
         const max = tokens.context_window ?? report.context_window ?? tokens.context_max
         const used = tokens.context_used ?? tokens.total_tokens ?? report.total_tokens ?? tokens.total
           ?? (usage?.input !== undefined && usage.output !== undefined ? usage.input + usage.output : undefined)

@@ -283,6 +283,173 @@ describe('Hermes event translator', () => {
     expect(debug).toEqual(['gateway.unknown'])
   })
 
+  test('subtracts cumulative usage across completed turns', () => {
+    const { send } = setup()
+    send('message.start')
+    send('message.complete', { text: 'First', usage: { input_tokens: 80, output_tokens: 8 } })
+    send('message.start')
+    const reply = send('message.complete', { text: 'Second', usage: { input_tokens: 110, output_tokens: 11 } })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage).toEqual({ input: 30, output: 3 })
+  })
+
+  test('books a fresh baseline after cumulative token counters reset', () => {
+    const { send } = setup()
+    send('message.start')
+    send('message.complete', { text: 'First', usage: { input: 30, output: 10, prompt: 100, cache_read: 70 } })
+    send('message.start')
+    const reset = send('message.complete', { text: 'Reset', usage: { input: 35, output: 12, prompt: 40, cache_read: 5 } })
+    expect(reset.events.find(e => e.type === 'assistant.message')?.usage)
+      .toEqual({ input: 35, output: 12, cacheRead: 5 })
+    send('message.start')
+    const next = send('message.complete', { text: 'Next', usage: { input: 40, output: 14, prompt: 50, cache_read: 10 } })
+    expect(next.events.find(e => e.type === 'assistant.message')?.usage)
+      .toEqual({ input: 5, output: 2, cacheRead: 5 })
+  })
+
+  test('detects a counter reset in snapshots without explicit prompt totals', () => {
+    const { send } = setup()
+    send('message.start')
+    send('message.complete', { text: 'First', usage: { input_tokens: 100, output_tokens: 5 } })
+    send('message.start')
+    const reset = send('message.complete', { text: 'Reset', usage: { input_tokens: 10, output_tokens: 7 } })
+    expect(reset.events.find(e => e.type === 'assistant.message')?.usage).toEqual({ input: 10, output: 7 })
+  })
+
+  test('clamps negative component deltas from embedded cache percentage rounding', () => {
+    const { send } = setup()
+    send('message.start')
+    send('message.complete', { text: 'First', usage: { input: 10000, output: 10, prompt: 10000, cache_hit_pct: 50 } })
+    send('message.start')
+    const reply = send('message.complete', {
+      text: 'Second', usage: { input: 10001, output: 12, prompt: 10001, cache_hit_pct: 49.98 },
+    })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage).toEqual({ input: 3, output: 2, cacheRead: 0 })
+  })
+
+  test('seeds the resume baseline from the first idle usage snapshot', () => {
+    const { send } = setup()
+    expect(send('session.usage', {
+      input_tokens: 0, output_tokens: 5, prompt_tokens: 100, cache_read_tokens: 100, cache_write_tokens: 0,
+      usage: { input: 100, output: 5, prompt: 100, context_used: 50, context_max: 1000, cache_hit_pct: 100 },
+    })).toEqual(batch('frame', { type: 'context.usage', used: 50, max: 1000 }))
+    send('session.usage', { input_tokens: 8, output_tokens: 7, prompt_tokens: 108, cache_read_tokens: 100 })
+    send('message.start')
+    const reply = send('message.complete', {
+      text: 'Resumed', usage: { input: 10, output: 8, prompt: 110, cache_read: 100, cache_write: 0 },
+    })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage)
+      .toEqual({ input: 10, output: 3, cacheRead: 0, cacheWrite: 0 })
+  })
+
+  test('preserves last request usage when completion repeats the cumulative snapshot', () => {
+    const { send } = setup()
+    const usage = { input: 10, output: 3, prompt: 10 }
+    send('message.start')
+    send('message.complete', { text: 'First', usage })
+    send('message.start')
+    const reply = send('message.complete', { text: 'Reused', response_reused: true, usage })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage).toBeUndefined()
+    expect(reply.events.find(e => e.type === 'turn.end')?.usage).toBeUndefined()
+  })
+
+  test('suppresses all-zero usage after a backend reset', () => {
+    const { send } = setup()
+    send('message.start')
+    const first = send('message.complete', { text: 'First', usage: { input: 0, output: 0 } })
+    expect(first.events.find(e => e.type === 'assistant.message')?.usage).toEqual({ input: 0, output: 0 })
+    send('message.start')
+    send('message.complete', { text: 'Billed', usage: { input: 10, output: 3 } })
+    send('message.start')
+    const reset = send('message.complete', { text: 'Reset', usage: { input: 0, output: 0 } })
+    expect(reset.events.find(e => e.type === 'assistant.message')?.usage).toBeUndefined()
+  })
+
+  test('books cumulative usage on the commentary for the completed parallel tool batch', () => {
+    const { send } = setup()
+    send('message.start')
+    send('message.delta', { text: 'Checking files' })
+    send('tool.start', { tool_id: 'a', name: 'read' })
+    send('tool.start', { tool_id: 'b', name: 'read' })
+    send('session.usage', { input_tokens: 20, output_tokens: 4 })
+    send('session.usage', { input_tokens: 30, output_tokens: 6 })
+    const first = send('tool.complete', { tool_id: 'a' })
+    expect(first.events.map(e => e.type)).toEqual(['tool.result'])
+    const tools = send('tool.complete', { tool_id: 'b' })
+    expect(tools.events.find(e => e.type === 'assistant.message'))
+      .toMatchObject({ step: 1, usage: { input: 30, output: 6 } })
+    send('message.delta', { text: 'Done' })
+    const reply = send('message.complete', { usage: { input_tokens: 50, output_tokens: 8 } })
+    expect(reply.events.find(e => e.type === 'assistant.message'))
+      .toMatchObject({ step: 2, usage: { input: 20, output: 2 } })
+  })
+
+  test('books a tool-only step separately from the following text step', () => {
+    const { send } = setup({ initialModel: 'model-a' })
+    send('message.start')
+    send('tool.start', { tool_id: 'a', name: 'read' })
+    send('session.usage', { input_tokens: 30, output_tokens: 6 })
+    const tools = send('tool.complete', { tool_id: 'a' })
+    expect(tools.events.find(e => e.type === 'usage')).toEqual({
+      type: 'usage', seq: 3, ...stepOne, time: TIME, model: 'model-a', usage: { input: 30, output: 6 },
+    })
+    send('message.delta', { text: 'Done' })
+    const reply = send('message.complete', { usage: { input_tokens: 50, output_tokens: 7 } })
+    expect(reply.events.find(e => e.type === 'assistant.message'))
+      .toMatchObject({ step: 2, usage: { input: 20, output: 1 } })
+  })
+
+  test('counts cache growth after a tool step in a fully cached turn', () => {
+    const { send } = setup()
+    send('message.start')
+    send('tool.start', { tool_id: 'a', name: 'read' })
+    send('session.usage', {
+      input_tokens: 0, output_tokens: 5, prompt_tokens: 100, cache_read_tokens: 100, cache_write_tokens: 0,
+      usage: { input: 100, output: 5, prompt: 100, cache_hit_pct: 100 },
+    })
+    const tools = send('tool.complete', { tool_id: 'a' })
+    expect(tools.events.find(e => e.type === 'usage')?.usage).toEqual({ input: 0, output: 5, cacheRead: 100, cacheWrite: 0 })
+    const reply = send('message.complete', {
+      text: 'Done', usage: { input: 160, output: 7, prompt: 160, cache_hit_pct: 100 },
+    })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage)
+      .toMatchObject({ input: 0, output: 2, cacheRead: 60 })
+  })
+
+  test('normalizes embedded prompt and cache counters before booking step deltas', () => {
+    const { send } = setup()
+    send('message.start')
+    send('tool.start', { tool_id: 'a', name: 'read' })
+    send('session.usage', { usage: { input: 30, output: 5, prompt: 100, cache_hit_pct: 60 } })
+    const tools = send('tool.complete', { tool_id: 'a' })
+    expect(tools.events.find(e => e.type === 'usage')?.usage)
+      .toEqual({ input: 30, output: 5, cacheRead: 60, cacheWrite: 10 })
+    const reply = send('message.complete', {
+      text: 'Done', usage: { input: 40, output: 7, prompt: 200, cache_hit_pct: 70 },
+    })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage)
+      .toEqual({ input: 10, output: 2, cacheRead: 80, cacheWrite: 10 })
+  })
+
+  test('keeps known cumulative cache counters across sparse usage snapshots', () => {
+    const { send } = setup()
+    send('message.start')
+    send('message.complete', { text: 'First', usage: { input: 30, output: 5, prompt: 100, cache_read: 70 } })
+    send('message.start')
+    const sparse = send('message.complete', { text: 'Sparse', usage: { input: 40, output: 7 } })
+    expect(sparse.events.find(e => e.type === 'assistant.message')?.usage).toEqual({ input: 10, output: 2 })
+    send('message.start')
+    const reply = send('message.complete', { text: 'Next', usage: { input: 50, output: 10, prompt: 150, cache_read: 100 } })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage).toEqual({ input: 10, output: 3, cacheRead: 30 })
+  })
+
+  test('books the latest turn snapshot when completion has no usage payload', () => {
+    const { send } = setup()
+    send('message.start')
+    send('session.usage', { input_tokens: 20, output_tokens: 5 })
+    const reply = send('message.complete', { text: 'Done' })
+    expect(reply.events.find(e => e.type === 'assistant.message')?.usage).toEqual({ input: 20, output: 5 })
+  })
+
   test('reports context.usage on mid-turn session.usage without double-counting incremental usage', () => {
     const { send } = setup({ initialModel: 'model-a' })
     expect(send('session.usage', { total_tokens: 0, context_window: 100 })).toEqual(batch('frame', { type: 'context.usage', used: 0, max: 100 }))
@@ -324,9 +491,10 @@ describe('Hermes event translator', () => {
       usage: { input: 1200, output: 500, cacheRead: 10200, cacheWrite: 600 },
     })
 
-    // 100% cache hit: Hermes tui_usage falls back `input = input_tokens or prompt_tokens`
-    send('message.start')
-    send('session.usage', {
+    // 100% cache hit in a fresh session: tui_usage falls back to prompt_tokens.
+    const fullHit = setup().send
+    fullHit('message.start')
+    fullHit('session.usage', {
       input_tokens: 0,
       output_tokens: 300,
       cache_read_tokens: 12000,
@@ -334,7 +502,7 @@ describe('Hermes event translator', () => {
       prompt_tokens: 12000,
       usage: { input: 12000, output: 300, prompt: 12000, cache_hit_pct: 100 },
     })
-    expect(send('message.complete', {
+    expect(fullHit('message.complete', {
       text: 'Full cache hit',
       usage: { input: 12000, output: 300, prompt: 12000, cache_hit_pct: 100 },
     }).events[0]).toMatchObject({
@@ -342,11 +510,11 @@ describe('Hermes event translator', () => {
       usage: { input: 0, output: 300, cacheRead: 12000, cacheWrite: 0 },
     })
 
-    // Next turn without session.usage does not inherit stale cache counters
-    send('message.start')
-    const uncached = send('message.complete', {
+    // The next turn without session.usage does not inherit stale cache counters.
+    fullHit('message.start')
+    const uncached = fullHit('message.complete', {
       text: 'No cache',
-      usage: { input: 500, output: 100, prompt: 500 },
+      usage: { input: 500, output: 400, prompt: 12500 },
     }).events[0]
     expect(uncached).toMatchObject({ type: 'assistant.message', usage: { input: 500, output: 100 } })
     expect(uncached?.type === 'assistant.message' ? uncached.usage?.cacheRead : undefined).toBeUndefined()
@@ -363,9 +531,10 @@ describe('Hermes event translator', () => {
       usage: { input: 1200, output: 500, cacheRead: 10200, cacheWrite: 600 },
     })
 
-    // 100% cache hit in embedded mode where input === prompt
-    send('message.start')
-    expect(send('message.complete', {
+    // A fresh embedded session with 100% cache hit has input === prompt on the wire.
+    const fullHit = setup().send
+    fullHit('message.start')
+    expect(fullHit('message.complete', {
       text: 'Embedded full hit',
       usage: { input: 10000, output: 200, prompt: 10000, cache_hit_pct: 100 },
     }).events[0]).toMatchObject({
