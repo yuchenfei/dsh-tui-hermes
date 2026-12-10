@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/yuchenfei/dsh-tui-hermes/compare/v0.3.0...v0.3.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **session:** book cumulative usage deltas across turns and tool steps ([5036aaa](https://github.com/yuchenfei/dsh-tui-hermes/commit/5036aaa99833754846e3f999e05bb463500602b1))
+
 ## [0.3.0](https://github.com/yuchenfei/dsh-tui-hermes/compare/v0.2.0...v0.3.0) (2026-12-08)
 
 
