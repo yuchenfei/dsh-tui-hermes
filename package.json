@@ -1,6 +1,6 @@
 {
   "name": "dsh-tui-hermes",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "External dsh-TUI backend plugin driving local Hermes Agent over hermes-gateway-v1",
   "type": "module",
   "license": "MIT",
