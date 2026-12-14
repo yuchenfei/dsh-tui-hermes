@@ -3,7 +3,7 @@
   "manifestVersion": "0.15",
   "id": "dev.yuchenfei.dsh-tui-hermes",
   "name": "Hermes Backend",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "facets": {
     "host": {
       "entry": "dist/backend.js",
