@@ -552,17 +552,19 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
     await waitFor(() => events.some(e => e.type === 'session.ready'))
 
     try {
-      // 1. steer accepted (emits user.message)
+      // 1. steer accepted (emits user.message and claims the host pending preview)
       expect(await session.submit({ text: 'Focus on tests', clientMessageId: 's-1' }, 'steer')).toEqual({ accepted: true })
       const steerCall = gateway.rpcCalls.find(c => c.method === 'session.steer')
       expect(steerCall?.params).toEqual({ session_id: 'live-sess-1', text: 'Focus on tests', execution_generation: 5 })
       expect(events.some(e => e.type === 'user.message' && e.id === 's-1')).toBe(true)
+      expect(events.some(e => e.type === 'pending.changed' && e.claimed?.includes('s-1'))).toBe(true)
 
       // 2a. canonical steer rejected with delivered: false -> dropped: true (guaranteed undelivered)
       steerReply = { status: 'rejected', delivered: false, execution_generation: 5, authority_epoch: 1 }
       const rejectedUndelivered = await session.submit({ text: 'Too late', clientMessageId: 's-2' }, 'steer')
       expect(rejectedUndelivered.accepted).toBe(false)
       expect(rejectedUndelivered.dropped).toBe(true)
+      expect(events.some(e => e.type === 'pending.changed' && e.claimed?.includes('s-2'))).toBe(false)
 
       // 2b. canonical steer rejected WITHOUT delivered: false -> dropped omitted (may have been delivered)
       steerReply = { status: 'rejected', execution_generation: 5, authority_epoch: 1 }
@@ -573,10 +575,11 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       // 3. cancel with empty tracked queue -> confirmed
       expect(await session.cancel('interrupt')).toEqual({ stillQueued: [], outcome: 'confirmed' })
 
-      // 4a. followup that starts immediately (turn ended just before submit) -> not tracked as pending
+      // 4a. followup that starts immediately (turn ended just before submit) -> claimed immediately, not left pending
       followupStatus = 'started'
       expect(await session.submit({ text: 'Started immediately', clientMessageId: 'f-now' }, 'followup')).toEqual({ accepted: true })
       expect(events.some(e => e.type === 'user.message' && e.id === 'f-now')).toBe(true)
+      expect(events.some(e => e.type === 'pending.changed' && e.claimed?.includes('f-now'))).toBe(true)
       expect(await session.cancel('interrupt')).toEqual({ stillQueued: [], outcome: 'confirmed' })
 
       // 4b. followup -> queued: true & tracked in pending.changed
@@ -590,6 +593,15 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
         queued: true,
       })
       expect(events.some(e => e.type === 'pending.changed' && e.items.some(i => i.id === 'f-1'))).toBe(true)
+
+      // 4c. steer accepted while a followup is queued claims only the steer and keeps the queued followup
+      steerReply = { status: 'queued', execution_generation: 5, authority_epoch: 1 }
+      expect(await session.submit({ text: 'Mid-turn steer', clientMessageId: 's-4' }, 'steer')).toEqual({ accepted: true })
+      expect(events.findLast(e => e.type === 'pending.changed')).toEqual({
+        type: 'pending.changed',
+        items: [{ id: 'f-1', text: 'Then summarize', placement: 'followup' }],
+        claimed: ['s-4'],
+      })
 
       // 5. cancel with non-empty tracked queue -> honest `unknown` with tracked ids
       expect(await session.cancel('interrupt')).toEqual({ stillQueued: ['f-1'], outcome: 'unknown' })
@@ -613,11 +625,16 @@ describe('openHermesSession — Phase 2 core chat loop', () => {
       expect(events.some(e => e.type === 'user.message' && e.id === 'f-1')).toBe(true)
       expect(await session.cancel('interrupt')).toEqual({ stillQueued: [], outcome: 'confirmed' })
 
-      // 8. now placement -> calls session.interrupt then prompt.submit
+      // 8. now placement -> calls session.interrupt then prompt.submit and claims the preview
       const callsBeforeNow = gateway.rpcCalls.length
       expect(await session.submit({ text: 'Urgent pivot', clientMessageId: 'n-1' }, 'now')).toEqual({ accepted: true })
       const nowCalls = gateway.rpcCalls.slice(callsBeforeNow).map(c => c.method)
       expect(nowCalls).toEqual(['session.interrupt', 'prompt.submit'])
+      expect(events.some(e => e.type === 'pending.changed' && e.claimed?.includes('n-1'))).toBe(true)
+
+      // 9. turn placement -> claims the preview immediately
+      expect(await session.submit({ text: 'Fresh turn', clientMessageId: 't-1' }, 'turn')).toEqual({ accepted: true })
+      expect(events.some(e => e.type === 'pending.changed' && e.claimed?.includes('t-1'))).toBe(true)
     } finally {
       await session.dispose()
       await client.close()

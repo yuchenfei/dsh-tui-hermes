@@ -1109,17 +1109,24 @@ export async function openHermesSession(
 
   const emitUserMessage = (input: AgentInput, text: string): void => {
     livePrompts.set(`user-${input.clientMessageId}`, { text: text.trim(), hasImages: Boolean(input.images?.length) })
-    emit([{
-      type: 'user.message',
-      id: input.clientMessageId,
-      anchor: `user-${input.clientMessageId}`,
-      seq: translator.nextSeq(),
-      time: now(),
-      source: 'user',
-      text: input.text || text,
-      blocks: input.blocks && input.blocks.length > 0 ? input.blocks : [{ type: 'text', text: input.text || text }],
-      ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
-    }], 'sync')
+    emit([
+      {
+        type: 'user.message',
+        id: input.clientMessageId,
+        anchor: `user-${input.clientMessageId}`,
+        seq: translator.nextSeq(),
+        time: now(),
+        source: 'user',
+        text: input.text || text,
+        blocks: input.blocks && input.blocks.length > 0 ? input.blocks : [{ type: 'text', text: input.text || text }],
+        ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+      },
+      {
+        type: 'pending.changed',
+        items: currentPendingItems(),
+        claimed: [input.clientMessageId],
+      },
+    ], 'sync')
   }
 
   const capabilities: SessionCapabilities = {
